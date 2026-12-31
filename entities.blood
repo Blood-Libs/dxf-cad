@@ -1,0 +1,642 @@
+/// AutoCAD DXF CAD entities (`EntityCommon`, 15 entity variants across `EntityType`),
+/// `Block`, and top-level `Drawing` container with 3D bounding-box computation.
+namespace dxf_cad
+
+/// Attributes shared by every CAD entity (`handle`, `layer`, `color`, `line_type`,
+/// `line_weight`, `is_in_paper_space`, `elevation`).
+@derive(Eq, Show)
+pub struct EntityCommon {
+    pub handle: str
+    pub layer: str
+    pub color: ColorIndex
+    pub line_type: str
+    pub line_weight: i16
+    pub is_in_paper_space: bool
+    pub elevation: f64
+}
+
+/// Construct `EntityCommon` with canonical AutoCAD defaults (`layer = "0"`, `color = BYLAYER`,
+/// `line_type = "BYLAYER"`).
+@inline
+pub fn EntityCommon.default() -> EntityCommon {
+    EntityCommon {
+        handle: "",
+        layer: "0",
+        color: ColorIndex.by_layer(),
+        line_type: "BYLAYER",
+        line_weight: 0i16,
+        is_in_paper_space: false,
+        elevation: 0.0,
+    }
+}
+
+/// 3D straight line segment (`LINE`).
+@derive(Eq, Show)
+pub struct LineEntity {
+    pub p1: Point3
+    pub p2: Point3
+    pub thickness: f64
+    pub extrusion: Vec3
+}
+
+/// Construct a `LineEntity` between `p1` and `p2`.
+@inline(always)
+pub fn LineEntity.new(p1: Point3, p2: Point3) -> LineEntity {
+    LineEntity { p1, p2, thickness: 0.0, extrusion: Vec3.z_axis() }
+}
+
+/// 3D point entity (`POINT`).
+@derive(Copy, Eq, Show)
+pub struct PointEntity {
+    pub location: Point3
+    pub thickness: f64
+    pub angle: f64
+    pub extrusion: Vec3
+}
+
+/// Construct a `PointEntity` at `location`.
+@inline(always)
+pub fn PointEntity.new(location: Point3) -> PointEntity {
+    PointEntity { location, thickness: 0.0, angle: 0.0, extrusion: Vec3.z_axis() }
+}
+
+/// Planar circle (`CIRCLE`).
+@derive(Copy, Eq, Show)
+pub struct CircleEntity {
+    pub center: Point3
+    pub radius: f64
+    pub thickness: f64
+    pub normal: Vec3
+}
+
+/// Construct a `CircleEntity` with `center` and `radius`.
+@inline(always)
+pub fn CircleEntity.new(center: Point3, radius: f64) -> CircleEntity {
+    CircleEntity { center, radius, thickness: 0.0, normal: Vec3.z_axis() }
+}
+
+/// Circular arc (`ARC`, angles in degrees counter-clockwise from +X).
+@derive(Eq, Show)
+pub struct ArcEntity {
+    pub center: Point3
+    pub radius: f64
+    pub start_angle: f64
+    pub end_angle: f64
+    pub thickness: f64
+    pub normal: Vec3
+}
+
+/// Construct an `ArcEntity`.
+@inline(always)
+pub fn ArcEntity.new(center: Point3, radius: f64, start_angle: f64, end_angle: f64) -> ArcEntity {
+    ArcEntity { center, radius, start_angle, end_angle, thickness: 0.0, normal: Vec3.z_axis() }
+}
+
+/// Lightweight 2D polyline (`LWPOLYLINE`, R14+).
+@derive(Eq, Show)
+pub struct LwPolylineEntity {
+    pub flags: i32
+    pub constant_width: f64
+    pub thickness: f64
+    pub vertices: Vec<LwVertex>
+    pub extrusion: Vec3
+}
+
+/// Construct an empty `LwPolylineEntity`.
+pub fn LwPolylineEntity.new() -> LwPolylineEntity {
+    LwPolylineEntity {
+        flags: 0i32,
+        constant_width: 0.0,
+        thickness: 0.0,
+        vertices: Vec.new<LwVertex>(),
+        extrusion: Vec3.z_axis(),
+    }
+}
+
+/// True when bit 0 (`0x01`) of `flags` indicates a closed polyline.
+@inline(always)
+pub fn LwPolylineEntity.is_closed(p: LwPolylineEntity) -> bool {
+    (p.flags & 1i32) != 0i32
+}
+
+/// Single vertex belonging to a heavy `POLYLINE` entity (`VERTEX`).
+@derive(Copy, Eq, Show)
+pub struct PolyVertex {
+    pub location: Point3
+    pub start_width: f64
+    pub end_width: f64
+    pub bulge: f64
+    pub flags: i32
+}
+
+/// Construct a `PolyVertex` at `location`.
+@inline(always)
+pub fn PolyVertex.new(location: Point3) -> PolyVertex {
+    PolyVertex { location, start_width: 0.0, end_width: 0.0, bulge: 0.0, flags: 0i32 }
+}
+
+/// Heavy 2D/3D polyline (`POLYLINE` followed by `VERTEX`..`SEQEND`).
+@derive(Eq, Show)
+pub struct PolylineEntity {
+    pub location: Point3
+    pub flags: i32
+    pub thickness: f64
+    pub default_start_width: f64
+    pub default_end_width: f64
+    pub vertices: Vec<PolyVertex>
+    pub normal: Vec3
+}
+
+/// Construct an empty `PolylineEntity`.
+pub fn PolylineEntity.new() -> PolylineEntity {
+    PolylineEntity {
+        location: Point3.origin(),
+        flags: 0i32,
+        thickness: 0.0,
+        default_start_width: 0.0,
+        default_end_width: 0.0,
+        vertices: Vec.new<PolyVertex>(),
+        normal: Vec3.z_axis(),
+    }
+}
+
+/// True when bit 0 (`0x01`) of `flags` indicates a closed heavy polyline.
+@inline(always)
+pub fn PolylineEntity.is_closed(p: PolylineEntity) -> bool {
+    (p.flags & 1i32) != 0i32
+}
+
+/// 3D triangular or quadrilateral surface face (`3DFACE`).
+@derive(Eq, Show)
+pub struct Face3DEntity {
+    pub p1: Point3
+    pub p2: Point3
+    pub p3: Point3
+    pub p4: Point3
+    pub edge_flags: i32
+}
+
+/// Construct a `Face3DEntity` from four corners (repeat `p3` as `p4` for triangles).
+@inline(always)
+pub fn Face3DEntity.new(p1: Point3, p2: Point3, p3: Point3, p4: Point3) -> Face3DEntity {
+    Face3DEntity { p1, p2, p3, p4, edge_flags: 0i32 }
+}
+
+/// Filled 2D solid triangle/quadrilateral (`SOLID`).
+@derive(Eq, Show)
+pub struct SolidEntity {
+    pub p1: Point3
+    pub p2: Point3
+    pub p3: Point3
+    pub p4: Point3
+    pub thickness: f64
+    pub extrusion: Vec3
+}
+
+/// Construct a `SolidEntity` from four corners.
+@inline(always)
+pub fn SolidEntity.new(p1: Point3, p2: Point3, p3: Point3, p4: Point3) -> SolidEntity {
+    SolidEntity { p1, p2, p3, p4, thickness: 0.0, extrusion: Vec3.z_axis() }
+}
+
+/// Single-line CAD text annotation (`TEXT`).
+@derive(Eq, Show)
+pub struct TextEntity {
+    pub location: Point3
+    pub second_alignment: Point3
+    pub height: f64
+    pub value: str
+    pub rotation: f64
+    pub x_scale: f64
+    pub oblique_angle: f64
+    pub style: str
+    pub h_align: i16
+    pub v_align: i16
+    pub thickness: f64
+    pub normal: Vec3
+}
+
+/// Construct a `TextEntity` with canonical defaults (`height = 1.0`, `style = "STANDARD"`).
+pub fn TextEntity.new(location: Point3, height: f64, value: str) -> TextEntity {
+    TextEntity {
+        location,
+        second_alignment: Point3.origin(),
+        height,
+        value: value.clone(),
+        rotation: 0.0,
+        x_scale: 1.0,
+        oblique_angle: 0.0,
+        style: "STANDARD",
+        h_align: 0i16,
+        v_align: 0i16,
+        thickness: 0.0,
+        normal: Vec3.z_axis(),
+    }
+}
+
+/// Multi-line formatted CAD text annotation (`MTEXT`).
+@derive(Eq, Show)
+pub struct MTextEntity {
+    pub location: Point3
+    pub height: f64
+    pub rect_width: f64
+    pub attachment: i16
+    pub direction: i16
+    pub extended_text: Vec<str>
+    pub text: str
+    pub style: str
+    pub rotation: f64
+    pub x_axis: Vec3
+    pub normal: Vec3
+}
+
+/// Construct an `MTextEntity`.
+pub fn MTextEntity.new(location: Point3, height: f64, text: str) -> MTextEntity {
+    MTextEntity {
+        location,
+        height,
+        rect_width: 1.0,
+        attachment: 1i16,
+        direction: 1i16,
+        extended_text: Vec.new<str>(),
+        text: text.clone(),
+        style: "STANDARD",
+        rotation: 0.0,
+        x_axis: Vec3.x_axis(),
+        normal: Vec3.z_axis(),
+    }
+}
+
+/// Return the concatenated full text (`extended_text` chunks followed by `text`).
+pub fn MTextEntity.full_text(m: MTextEntity) -> str {
+    if m.extended_text.is_empty() {
+        return m.text.clone()
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < m.extended_text.len() {
+        out.push(m.extended_text[i])
+        i += 1u64
+    }
+    out.push(m.text)
+    out
+}
+
+/// Block reference insertion (`INSERT`).
+@derive(Eq, Show)
+pub struct InsertEntity {
+    pub name: str
+    pub location: Point3
+    pub x_scale: f64
+    pub y_scale: f64
+    pub z_scale: f64
+    pub rotation: f64
+    pub column_count: i16
+    pub row_count: i16
+    pub column_spacing: f64
+    pub row_spacing: f64
+    pub extrusion: Vec3
+}
+
+/// Construct an `InsertEntity` referencing block `name` at `location`.
+pub fn InsertEntity.new(name: str, location: Point3) -> InsertEntity {
+    InsertEntity {
+        name: name.clone(),
+        location,
+        x_scale: 1.0,
+        y_scale: 1.0,
+        z_scale: 1.0,
+        rotation: 0.0,
+        column_count: 1i16,
+        row_count: 1i16,
+        column_spacing: 0.0,
+        row_spacing: 0.0,
+        extrusion: Vec3.z_axis(),
+    }
+}
+
+/// Planar ellipse or elliptical arc (`ELLIPSE`).
+@derive(Eq, Show)
+pub struct EllipseEntity {
+    pub center: Point3
+    pub major_axis: Vec3
+    pub normal: Vec3
+    pub minor_axis_ratio: f64
+    pub start_param: f64
+    pub end_param: f64
+}
+
+/// Construct a full `EllipseEntity` (`start_param = 0.0`, `end_param = 2 * pi`).
+@inline(always)
+pub fn EllipseEntity.new(center: Point3, major_axis: Vec3, minor_axis_ratio: f64) -> EllipseEntity {
+    EllipseEntity {
+        center,
+        major_axis,
+        normal: Vec3.z_axis(),
+        minor_axis_ratio,
+        start_param: 0.0,
+        end_param: 6.283185307179586,
+    }
+}
+
+/// NURBS / B-spline curve (`SPLINE`).
+@derive(Eq, Show)
+pub struct SplineEntity {
+    pub flags: i32
+    pub degree: i32
+    pub normal: Vec3
+    pub knot_tolerance: f64
+    pub control_tolerance: f64
+    pub fit_tolerance: f64
+    pub start_tangent: Point3
+    pub end_tangent: Point3
+    pub knots: Vec<f64>
+    pub weights: Vec<f64>
+    pub control_points: Vec<Point3>
+    pub fit_points: Vec<Point3>
+}
+
+/// Construct an empty `SplineEntity` with canonical defaults.
+pub fn SplineEntity.new(degree: i32) -> SplineEntity {
+    SplineEntity {
+        flags: 0i32,
+        degree,
+        normal: Vec3.z_axis(),
+        knot_tolerance: 0.0000001,
+        control_tolerance: 0.0000001,
+        fit_tolerance: 0.0000000001,
+        start_tangent: Point3.origin(),
+        end_tangent: Point3.origin(),
+        knots: Vec.new<f64>(),
+        weights: Vec.new<f64>(),
+        control_points: Vec.new<Point3>(),
+        fit_points: Vec.new<Point3>(),
+    }
+}
+
+/// Semi-infinite construction ray (`RAY`).
+@derive(Copy, Eq, Show)
+pub struct RayEntity {
+    pub start: Point3
+    pub direction: Vec3
+}
+
+/// Construct a `RayEntity`.
+@inline(always)
+pub fn RayEntity.new(start: Point3, direction: Vec3) -> RayEntity {
+    RayEntity { start, direction }
+}
+
+/// Infinite construction line (`XLINE`).
+@derive(Copy, Eq, Show)
+pub struct XLineEntity {
+    pub point: Point3
+    pub direction: Vec3
+}
+
+/// Construct an `XLineEntity`.
+@inline(always)
+pub fn XLineEntity.new(point: Point3, direction: Vec3) -> XLineEntity {
+    XLineEntity { point, direction }
+}
+
+/// Discriminated union of all 15 supported CAD entity types.
+@derive(Eq, Show)
+pub enum EntityType {
+    Line(LineEntity)
+    Point(PointEntity)
+    Circle(CircleEntity)
+    Arc(ArcEntity)
+    LwPolyline(LwPolylineEntity)
+    Polyline(PolylineEntity)
+    Face3D(Face3DEntity)
+    Solid(SolidEntity)
+    Text(TextEntity)
+    MText(MTextEntity)
+    Insert(InsertEntity)
+    Ellipse(EllipseEntity)
+    Spline(SplineEntity)
+    Ray(RayEntity)
+    XLine(XLineEntity)
+}
+
+/// Compact tag enum for zero-allocation entity classification & streaming summaries.
+@derive(Copy, Eq, Show)
+pub enum EntityKindTag {
+    Line
+    Point
+    Circle
+    Arc
+    LwPolyline
+    Polyline
+    Face3D
+    Solid
+    Text
+    MText
+    Insert
+    Ellipse
+    Spline
+    Ray
+    XLine
+    Unknown
+}
+
+/// Return the compact `EntityKindTag` of an `EntityType`.
+@inline(always)
+pub fn EntityType.kind_tag(et: EntityType) -> EntityKindTag {
+    match et {
+        .Line(_) => .Line,
+        .Point(_) => .Point,
+        .Circle(_) => .Circle,
+        .Arc(_) => .Arc,
+        .LwPolyline(_) => .LwPolyline,
+        .Polyline(_) => .Polyline,
+        .Face3D(_) => .Face3D,
+        .Solid(_) => .Solid,
+        .Text(_) => .Text,
+        .MText(_) => .MText,
+        .Insert(_) => .Insert,
+        .Ellipse(_) => .Ellipse,
+        .Spline(_) => .Spline,
+        .Ray(_) => .Ray,
+        .XLine(_) => .XLine,
+    }
+}
+
+/// Top-level CAD entity pairing `EntityCommon` metadata with its geometric `EntityType`.
+@derive(Eq, Show)
+pub struct Entity {
+    pub common: EntityCommon
+    pub specific: EntityType
+}
+
+/// Construct an `Entity` with default `EntityCommon` metadata.
+pub fn Entity.new(move specific: EntityType) -> Entity {
+    Entity { common: EntityCommon.default(), specific: move specific }
+}
+
+/// Construct an `Entity` on a named layer.
+pub fn Entity.on_layer(layer: str, move specific: EntityType) -> Entity {
+    let common: EntityCommon = EntityCommon.default()
+    common.layer = layer.clone()
+    Entity { common: move common, specific: move specific }
+}
+
+/// Reusable named block definition (`BLOCKS` section).
+@derive(Eq, Show)
+pub struct Block {
+    pub name: str
+    pub layer: str
+    pub handle: str
+    pub flags: i32
+    pub base_point: Point3
+    pub description: str
+    pub entities: Vec<Entity>
+}
+
+/// Construct an empty `Block` named `name`.
+pub fn Block.new(name: str) -> Block {
+    Block {
+        name: name.clone(),
+        layer: "0",
+        handle: "",
+        flags: 0i32,
+        base_point: Point3.origin(),
+        description: "",
+        entities: Vec.new<Entity>(),
+    }
+}
+
+/// Complete AutoCAD DXF drawing model.
+@derive(Eq, Show)
+pub struct Drawing {
+    pub header: HeaderVars
+    pub layers: Vec<Layer>
+    pub line_types: Vec<LineType>
+    pub styles: Vec<TextStyle>
+    pub views: Vec<ViewEntry>
+    pub blocks: Vec<Block>
+    pub entities: Vec<Entity>
+}
+
+/// Construct an empty `Drawing` with default `HeaderVars`.
+pub fn Drawing.new() -> Drawing {
+    Drawing {
+        header: HeaderVars.default(),
+        layers: Vec.new<Layer>(),
+        line_types: Vec.new<LineType>(),
+        styles: Vec.new<TextStyle>(),
+        views: Vec.new<ViewEntry>(),
+        blocks: Vec.new<Block>(),
+        entities: Vec.new<Entity>(),
+    }
+}
+
+/// Helper to fold a single `Point3` into an optional bounding box.
+@inline(always)
+priv fn accum_point(mut opt: Option<BoundingBox>, p: Point3) -> Option<BoundingBox> {
+    match opt {
+        .None => .Some(BoundingBox.from_point(p)),
+        .Some(bb) => {
+            let b: BoundingBox = bb
+            b.expand_point(p)
+            .Some(b)
+        },
+    }
+}
+
+/// Compute the axis-aligned 3D bounding box enclosing all entities in `d.entities`.
+///
+/// For circles, arcs, and ellipses, encloses the conservative center +/- radius/major-axis
+/// extents; returns `.None` when `d.entities` is empty (or contains only empty polylines/splines).
+pub fn Drawing.compute_bounds(d: Drawing) -> Option<BoundingBox> {
+    let acc: Option<BoundingBox> = .None
+    let i: u64 = 0u64
+    let n: u64 = d.entities.len()
+    while i < n {
+        let elev: f64 = d.entities[i].common.elevation
+        match d.entities[i].specific {
+            .Line(ln) => {
+                acc = accum_point(mut acc, ln.p1)
+                acc = accum_point(mut acc, ln.p2)
+            },
+            .Point(pt) => {
+                acc = accum_point(mut acc, pt.location)
+            },
+            .Circle(c) => {
+                let r: f64 = if c.radius < 0.0 { -c.radius } else { c.radius }
+                acc = accum_point(mut acc, Point3.new(c.center.x - r, c.center.y - r, c.center.z))
+                acc = accum_point(mut acc, Point3.new(c.center.x + r, c.center.y + r, c.center.z))
+            },
+            .Arc(a) => {
+                let r: f64 = if a.radius < 0.0 { -a.radius } else { a.radius }
+                acc = accum_point(mut acc, Point3.new(a.center.x - r, a.center.y - r, a.center.z))
+                acc = accum_point(mut acc, Point3.new(a.center.x + r, a.center.y + r, a.center.z))
+            },
+            .LwPolyline(lp) => {
+                let k: u64 = 0u64
+                while k < lp.vertices.len() {
+                    let v: LwVertex = lp.vertices[k]
+                    acc = accum_point(mut acc, Point3.new(v.x, v.y, elev))
+                    k += 1u64
+                }
+            },
+            .Polyline(pl) => {
+                let k: u64 = 0u64
+                while k < pl.vertices.len() {
+                    acc = accum_point(mut acc, pl.vertices[k].location)
+                    k += 1u64
+                }
+            },
+            .Face3D(f) => {
+                acc = accum_point(mut acc, f.p1)
+                acc = accum_point(mut acc, f.p2)
+                acc = accum_point(mut acc, f.p3)
+                acc = accum_point(mut acc, f.p4)
+            },
+            .Solid(s) => {
+                acc = accum_point(mut acc, s.p1)
+                acc = accum_point(mut acc, s.p2)
+                acc = accum_point(mut acc, s.p3)
+                acc = accum_point(mut acc, s.p4)
+            },
+            .Text(t) => {
+                acc = accum_point(mut acc, t.location)
+            },
+            .MText(m) => {
+                acc = accum_point(mut acc, m.location)
+            },
+            .Insert(ins) => {
+                acc = accum_point(mut acc, ins.location)
+            },
+            .Ellipse(el) => {
+                let dx: f64 = if el.major_axis.x < 0.0 { -el.major_axis.x } else { el.major_axis.x }
+                let dy: f64 = if el.major_axis.y < 0.0 { -el.major_axis.y } else { el.major_axis.y }
+                let dz: f64 = if el.major_axis.z < 0.0 { -el.major_axis.z } else { el.major_axis.z }
+                let span: f64 = dx + dy + dz
+                acc = accum_point(mut acc, Point3.new(el.center.x - span, el.center.y - span, el.center.z - dz))
+                acc = accum_point(mut acc, Point3.new(el.center.x + span, el.center.y + span, el.center.z + dz))
+            },
+            .Spline(sp) => {
+                let k: u64 = 0u64
+                while k < sp.control_points.len() {
+                    acc = accum_point(mut acc, sp.control_points[k])
+                    k += 1u64
+                }
+                let m: u64 = 0u64
+                while m < sp.fit_points.len() {
+                    acc = accum_point(mut acc, sp.fit_points[m])
+                    m += 1u64
+                }
+            },
+            .Ray(r) => {
+                acc = accum_point(mut acc, r.start)
+            },
+            .XLine(x) => {
+                acc = accum_point(mut acc, x.point)
+            },
+        }
+        i += 1u64
+    }
+    acc
+}

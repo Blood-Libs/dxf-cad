@@ -1,0 +1,13 @@
+/// Pure Blood zero-allocation lexer, CAD 2D/3D model, streaming scanner, parser, and
+/// canonical ASCII & Binary writer for AutoCAD DXF (Drawing Exchange Format, R12/AC1009
+/// through R2018/AC1032), covering HEADER, TABLES (LAYER/LTYPE/STYLE/VIEW), BLOCKS, and
+/// ENTITIES (LINE, POINT, CIRCLE, ARC, LWPOLYLINE, POLYLINE/VERTEX/SEQEND, 3DFACE, SOLID,
+/// TEXT, MTEXT, INSERT, ELLIPSE, SPLINE, RAY, XLINE).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "dxf_cad"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

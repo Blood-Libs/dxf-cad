@@ -1,0 +1,663 @@
+/// Canonical AutoCAD DXF ASCII and Binary writer (`DxfWriter`, `write_dxf_ascii`,
+/// `write_dxf_binary`) over `std.bytes.Bytes` with full `write -> parse -> eq` round-trip
+/// fidelity across `HEADER`, `TABLES` (`LTYPE`/`LAYER`/`STYLE`/`VIEW`), `BLOCKS`, and all
+/// 15 supported CAD entity types.
+namespace dxf_cad
+
+@inline(always)
+@overflow(wrap)
+priv fn i16_to_u16_bits(v: i16) -> u16 {
+    v.to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn i32_to_u32_bits(v: i32) -> u32 {
+    v.to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn i64_to_u64_bits(v: i64) -> u64 {
+    v.to_u64()
+}
+
+/// Format an `f64` into `buf` with shortest exact decimal representation and lowercase `'e'`.
+priv fn push_dxf_f64(mut buf: std.bytes.Bytes, v: f64) {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, v)
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 'E' {
+            buf.push_byte('e')
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+/// Buffered canonical AutoCAD DXF writer supporting both ASCII and Binary encodings.
+pub struct DxfWriter {
+    priv buf: std.bytes.Bytes
+    priv format: DxfFormat
+    priv two_byte_binary_codes: bool
+}
+
+/// Construct a `DxfWriter` for the given `format` and `version`.
+pub fn DxfWriter.new(format: DxfFormat, version: AcadVersion) -> DxfWriter {
+    DxfWriter.with_capacity(format, version, 1024u64)
+}
+
+/// Construct a `DxfWriter` with pre-allocated byte capacity.
+pub fn DxfWriter.with_capacity(format: DxfFormat, version: AcadVersion, cap: u64) -> DxfWriter {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    if format is .Binary {
+        let i: u64 = 0u64
+        while i < 22u64 {
+            buf.push_byte(BINARY_DXF_SENTINEL[i])
+            i += 1u64
+        }
+    }
+    DxfWriter {
+        buf: move buf,
+        format,
+        two_byte_binary_codes: version.uses_two_byte_binary_codes(),
+    }
+}
+
+/// Borrow the encoded DXF bytes without copying.
+@inline(always)
+pub fn DxfWriter.as_bytes(w: DxfWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Consume the writer and return its encoded bytes as `Vec<u8>`.
+pub fn DxfWriter.into_vec(move w: DxfWriter) -> Vec<u8> {
+    match move w {
+        DxfWriter { buf, .. } => buf.into_vec(),
+    }
+}
+
+/// Emit right-aligned 3-column ASCII group code + CRLF, or 1/2/3-byte binary group code.
+@inline
+priv fn DxfWriter.write_code(mut w: DxfWriter, code: i32) {
+    if w.format is .Ascii {
+        if code >= 0i32 && code < 10i32 {
+            w.buf.push_str("  ")
+        } else if code >= 10i32 && code < 100i32 {
+            w.buf.push_byte(' ')
+        }
+        w.buf.push_i64(code.to_i64())
+        w.buf.push_str("\r\n")
+    } else if w.two_byte_binary_codes {
+        w.buf.push_u16_le(i16_to_u16_bits(code.to_i16()))
+    } else if code >= 255i32 || code < 0i32 {
+        w.buf.push_byte(255u8)
+        w.buf.push_u16_le(i16_to_u16_bits(code.to_i16()))
+    } else {
+        w.buf.push_byte(code.to_u8())
+    }
+}
+
+/// Emit a string group-code pair (`0..=9`, `100..=105`, etc.).
+pub fn DxfWriter.write_str(mut w: DxfWriter, code: i32, val: str) fails { DxfError } {
+    let raw: [u8] = val
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    if w.format is .Ascii {
+        while i < n {
+            if raw[i] == '\r' || raw[i] == '\n' {
+                fail DxfError.new(.InvalidWriterValue)
+            }
+            i += 1u64
+        }
+        w.write_code(code)
+        w.buf.push_bytes(raw)
+        w.buf.push_str("\r\n")
+    } else {
+        while i < n {
+            if raw[i] == 0u8 {
+                fail DxfError.new(.InvalidWriterValue)
+            }
+            i += 1u64
+        }
+        w.write_code(code)
+        w.buf.push_bytes(raw)
+        w.buf.push_byte(0u8)
+    }
+}
+
+/// Emit an `f64` group-code pair.
+pub fn DxfWriter.write_f64(mut w: DxfWriter, code: i32, val: f64) fails { DxfError } {
+    if val != val || val == std.f64.INFINITY || val == std.f64.NEG_INFINITY {
+        fail DxfError.new(.InvalidFloat)
+    }
+    w.write_code(code)
+    if w.format is .Ascii {
+        push_dxf_f64(mut w.buf, val)
+        w.buf.push_str("\r\n")
+    } else {
+        w.buf.push_u64_le(std.f64.to_bits(val))
+    }
+}
+
+/// Emit an `i16` group-code pair.
+pub fn DxfWriter.write_i16(mut w: DxfWriter, code: i32, val: i16) {
+    w.write_code(code)
+    if w.format is .Ascii {
+        w.buf.push_i64(val.to_i64())
+        w.buf.push_str("\r\n")
+    } else {
+        w.buf.push_u16_le(i16_to_u16_bits(val))
+    }
+}
+
+/// Emit an `i32` group-code pair.
+pub fn DxfWriter.write_i32(mut w: DxfWriter, code: i32, val: i32) {
+    w.write_code(code)
+    if w.format is .Ascii {
+        w.buf.push_i64(val.to_i64())
+        w.buf.push_str("\r\n")
+    } else {
+        w.buf.push_u32_le(i32_to_u32_bits(val))
+    }
+}
+
+/// Emit an `i64` group-code pair.
+pub fn DxfWriter.write_i64(mut w: DxfWriter, code: i32, val: i64) {
+    w.write_code(code)
+    if w.format is .Ascii {
+        w.buf.push_i64(val)
+        w.buf.push_str("\r\n")
+    } else {
+        w.buf.push_u64_le(i64_to_u64_bits(val))
+    }
+}
+
+/// Emit a boolean group-code pair (`290..=299`).
+pub fn DxfWriter.write_bool(mut w: DxfWriter, code: i32, val: bool) {
+    w.write_code(code)
+    if w.format is .Ascii {
+        w.buf.push_byte(if val { '1' } else { '0' })
+        w.buf.push_str("\r\n")
+    } else if w.two_byte_binary_codes {
+        w.buf.push_byte(if val { 1u8 } else { 0u8 })
+    } else {
+        w.buf.push_u16_le(if val { 1u16 } else { 0u16 })
+    }
+}
+
+/// Emit a raw binary chunk group-code pair (`310..=319`, max 255 bytes in Binary DXF).
+pub fn DxfWriter.write_binary(mut w: DxfWriter, code: i32, chunk: [u8]) fails { DxfError } {
+    if chunk.len() > 255u64 {
+        fail DxfError.new(.BinaryChunkTooLong)
+    }
+    w.write_code(code)
+    if w.format is .Ascii {
+        let hex: [u8; 16] = [
+            '0', '1', '2', '3', '4', '5', '6', '7',
+            '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+        ]
+        let i: u64 = 0u64
+        while i < chunk.len() {
+            let b: u8 = chunk[i]
+            w.buf.push_byte(hex[(b >> 4u8).to_u64()])
+            w.buf.push_byte(hex[(b & 0x0Fu8).to_u64()])
+            i += 1u64
+        }
+        w.buf.push_str("\r\n")
+    } else {
+        w.buf.push_byte(chunk.len().to_u8())
+        w.buf.push_bytes(chunk)
+    }
+}
+
+priv fn DxfWriter.write_point3(mut w: DxfWriter, base_code: i32, p: Point3) fails { DxfError } {
+    w.write_f64(base_code, p.x)?
+    w.write_f64(base_code + 10i32, p.y)?
+    w.write_f64(base_code + 20i32, p.z)?
+}
+
+priv fn DxfWriter.write_vec3_if_non_z(mut w: DxfWriter, base_code: i32, v: Vec3) fails { DxfError } {
+    if v != Vec3.z_axis() {
+        w.write_f64(base_code, v.x)?
+        w.write_f64(base_code + 10i32, v.y)?
+        w.write_f64(base_code + 20i32, v.z)?
+    }
+}
+
+priv fn DxfWriter.write_vec3(mut w: DxfWriter, base_code: i32, v: Vec3) fails { DxfError } {
+    w.write_f64(base_code, v.x)?
+    w.write_f64(base_code + 10i32, v.y)?
+    w.write_f64(base_code + 20i32, v.z)?
+}
+
+priv fn DxfWriter.write_entity_common(mut w: DxfWriter, c: EntityCommon) fails { DxfError } {
+    if !c.handle.is_empty() {
+        w.write_str(5i32, c.handle)?
+    }
+    if c.is_in_paper_space {
+        w.write_i16(67i32, 1i16)
+    }
+    w.write_str(8i32, c.layer)?
+    if c.line_type != "BYLAYER" {
+        w.write_str(6i32, c.line_type)?
+    }
+    if !c.color.is_by_layer() {
+        w.write_i16(62i32, c.color.raw)
+    }
+    if c.line_weight != 0i16 {
+        w.write_i16(370i32, c.line_weight)
+    }
+    if c.elevation != 0.0 {
+        w.write_f64(38i32, c.elevation)?
+    }
+}
+
+priv fn DxfWriter.write_entity(mut w: DxfWriter, ent: Entity) fails { DxfError } {
+    match ent.specific {
+        .Line(ln) => {
+            w.write_str(0i32, "LINE")?
+            w.write_entity_common(ent.common)?
+            if ln.thickness != 0.0 { w.write_f64(39i32, ln.thickness)? }
+            w.write_point3(10i32, ln.p1)?
+            w.write_point3(11i32, ln.p2)?
+            w.write_vec3_if_non_z(210i32, ln.extrusion)?
+        },
+        .Point(pt) => {
+            w.write_str(0i32, "POINT")?
+            w.write_entity_common(ent.common)?
+            if pt.thickness != 0.0 { w.write_f64(39i32, pt.thickness)? }
+            w.write_point3(10i32, pt.location)?
+            w.write_vec3_if_non_z(210i32, pt.extrusion)?
+            if pt.angle != 0.0 { w.write_f64(50i32, pt.angle)? }
+        },
+        .Circle(c) => {
+            w.write_str(0i32, "CIRCLE")?
+            w.write_entity_common(ent.common)?
+            if c.thickness != 0.0 { w.write_f64(39i32, c.thickness)? }
+            w.write_point3(10i32, c.center)?
+            w.write_f64(40i32, c.radius)?
+            w.write_vec3_if_non_z(210i32, c.normal)?
+        },
+        .Arc(a) => {
+            w.write_str(0i32, "ARC")?
+            w.write_entity_common(ent.common)?
+            if a.thickness != 0.0 { w.write_f64(39i32, a.thickness)? }
+            w.write_point3(10i32, a.center)?
+            w.write_f64(40i32, a.radius)?
+            w.write_vec3_if_non_z(210i32, a.normal)?
+            w.write_f64(50i32, a.start_angle)?
+            w.write_f64(51i32, a.end_angle)?
+        },
+        .LwPolyline(lp) => {
+            w.write_str(0i32, "LWPOLYLINE")?
+            w.write_entity_common(ent.common)?
+            w.write_i32(90i32, lp.vertices.len().to_i32())
+            w.write_i16(70i32, lp.flags.to_i16())
+            if lp.constant_width != 0.0 { w.write_f64(43i32, lp.constant_width)? }
+            if lp.thickness != 0.0 { w.write_f64(39i32, lp.thickness)? }
+            let vi: u64 = 0u64
+            while vi < lp.vertices.len() {
+                let v: LwVertex = lp.vertices[vi]
+                w.write_f64(10i32, v.x)?
+                w.write_f64(20i32, v.y)?
+                if v.start_width != 0.0 { w.write_f64(40i32, v.start_width)? }
+                if v.end_width != 0.0 { w.write_f64(41i32, v.end_width)? }
+                if v.bulge != 0.0 { w.write_f64(42i32, v.bulge)? }
+                vi += 1u64
+            }
+            w.write_vec3_if_non_z(210i32, lp.extrusion)?
+        },
+        .Polyline(pl) => {
+            w.write_str(0i32, "POLYLINE")?
+            w.write_entity_common(ent.common)?
+            w.write_i16(66i32, 1i16)
+            w.write_point3(10i32, pl.location)?
+            if pl.thickness != 0.0 { w.write_f64(39i32, pl.thickness)? }
+            if pl.flags != 0i32 { w.write_i16(70i32, pl.flags.to_i16()) }
+            if pl.default_start_width != 0.0 { w.write_f64(40i32, pl.default_start_width)? }
+            if pl.default_end_width != 0.0 { w.write_f64(41i32, pl.default_end_width)? }
+            w.write_vec3_if_non_z(210i32, pl.normal)?
+            let vi: u64 = 0u64
+            while vi < pl.vertices.len() {
+                let v: PolyVertex = pl.vertices[vi]
+                w.write_str(0i32, "VERTEX")?
+                w.write_str(8i32, ent.common.layer)?
+                w.write_point3(10i32, v.location)?
+                if v.start_width != 0.0 { w.write_f64(40i32, v.start_width)? }
+                if v.end_width != 0.0 { w.write_f64(41i32, v.end_width)? }
+                if v.bulge != 0.0 { w.write_f64(42i32, v.bulge)? }
+                if v.flags != 0i32 { w.write_i16(70i32, v.flags.to_i16()) }
+                vi += 1u64
+            }
+            w.write_str(0i32, "SEQEND")?
+            w.write_str(8i32, ent.common.layer)?
+        },
+        .Face3D(f) => {
+            w.write_str(0i32, "3DFACE")?
+            w.write_entity_common(ent.common)?
+            w.write_point3(10i32, f.p1)?
+            w.write_point3(11i32, f.p2)?
+            w.write_point3(12i32, f.p3)?
+            w.write_point3(13i32, f.p4)?
+            if f.edge_flags != 0i32 { w.write_i16(70i32, f.edge_flags.to_i16()) }
+        },
+        .Solid(so) => {
+            w.write_str(0i32, "SOLID")?
+            w.write_entity_common(ent.common)?
+            w.write_point3(10i32, so.p1)?
+            w.write_point3(11i32, so.p2)?
+            w.write_point3(12i32, so.p3)?
+            w.write_point3(13i32, so.p4)?
+            if so.thickness != 0.0 { w.write_f64(39i32, so.thickness)? }
+            w.write_vec3_if_non_z(210i32, so.extrusion)?
+        },
+        .Text(t) => {
+            w.write_str(0i32, "TEXT")?
+            w.write_entity_common(ent.common)?
+            if t.thickness != 0.0 { w.write_f64(39i32, t.thickness)? }
+            w.write_point3(10i32, t.location)?
+            w.write_f64(40i32, t.height)?
+            w.write_str(1i32, t.value)?
+            if t.rotation != 0.0 { w.write_f64(50i32, t.rotation)? }
+            if t.x_scale != 1.0 { w.write_f64(41i32, t.x_scale)? }
+            if t.oblique_angle != 0.0 { w.write_f64(51i32, t.oblique_angle)? }
+            if t.style != "STANDARD" { w.write_str(7i32, t.style)? }
+            if t.h_align != 0i16 { w.write_i16(72i32, t.h_align) }
+            if t.second_alignment != Point3.origin() { w.write_point3(11i32, t.second_alignment)? }
+            w.write_vec3_if_non_z(210i32, t.normal)?
+            if t.v_align != 0i16 { w.write_i16(73i32, t.v_align) }
+        },
+        .MText(m) => {
+            w.write_str(0i32, "MTEXT")?
+            w.write_entity_common(ent.common)?
+            w.write_point3(10i32, m.location)?
+            w.write_f64(40i32, m.height)?
+            w.write_f64(41i32, m.rect_width)?
+            w.write_i16(71i32, m.attachment)
+            w.write_i16(72i32, m.direction)
+            let ei: u64 = 0u64
+            while ei < m.extended_text.len() {
+                w.write_str(3i32, m.extended_text[ei])?
+                ei += 1u64
+            }
+            w.write_str(1i32, m.text)?
+            if m.style != "STANDARD" { w.write_str(7i32, m.style)? }
+            w.write_vec3_if_non_z(210i32, m.normal)?
+            if m.x_axis != Vec3.x_axis() { w.write_vec3(11i32, m.x_axis)? }
+            if m.rotation != 0.0 { w.write_f64(50i32, m.rotation)? }
+        },
+        .Insert(ins) => {
+            w.write_str(0i32, "INSERT")?
+            w.write_entity_common(ent.common)?
+            w.write_str(2i32, ins.name)?
+            w.write_point3(10i32, ins.location)?
+            if ins.x_scale != 1.0 { w.write_f64(41i32, ins.x_scale)? }
+            if ins.y_scale != 1.0 { w.write_f64(42i32, ins.y_scale)? }
+            if ins.z_scale != 1.0 { w.write_f64(43i32, ins.z_scale)? }
+            if ins.rotation != 0.0 { w.write_f64(50i32, ins.rotation)? }
+            if ins.column_count != 1i16 { w.write_i16(70i32, ins.column_count) }
+            if ins.row_count != 1i16 { w.write_i16(71i32, ins.row_count) }
+            if ins.column_spacing != 0.0 { w.write_f64(44i32, ins.column_spacing)? }
+            if ins.row_spacing != 0.0 { w.write_f64(45i32, ins.row_spacing)? }
+            w.write_vec3_if_non_z(210i32, ins.extrusion)?
+        },
+        .Ellipse(el) => {
+            w.write_str(0i32, "ELLIPSE")?
+            w.write_entity_common(ent.common)?
+            w.write_point3(10i32, el.center)?
+            w.write_vec3(11i32, el.major_axis)?
+            w.write_vec3_if_non_z(210i32, el.normal)?
+            w.write_f64(40i32, el.minor_axis_ratio)?
+            w.write_f64(41i32, el.start_param)?
+            w.write_f64(42i32, el.end_param)?
+        },
+        .Spline(sp) => {
+            w.write_str(0i32, "SPLINE")?
+            w.write_entity_common(ent.common)?
+            w.write_vec3(210i32, sp.normal)?
+            w.write_i16(70i32, sp.flags.to_i16())
+            w.write_i16(71i32, sp.degree.to_i16())
+            w.write_i16(72i32, sp.knots.len().to_i16())
+            w.write_i16(73i32, sp.control_points.len().to_i16())
+            w.write_i16(74i32, sp.fit_points.len().to_i16())
+            w.write_f64(42i32, sp.knot_tolerance)?
+            w.write_f64(43i32, sp.control_tolerance)?
+            w.write_f64(44i32, sp.fit_tolerance)?
+            w.write_point3(12i32, sp.start_tangent)?
+            w.write_point3(13i32, sp.end_tangent)?
+            let ki: u64 = 0u64
+            while ki < sp.knots.len() {
+                w.write_f64(40i32, sp.knots[ki])?
+                ki += 1u64
+            }
+            let wi: u64 = 0u64
+            while wi < sp.weights.len() {
+                w.write_f64(41i32, sp.weights[wi])?
+                wi += 1u64
+            }
+            let ci: u64 = 0u64
+            while ci < sp.control_points.len() {
+                w.write_point3(10i32, sp.control_points[ci])?
+                ci += 1u64
+            }
+            let fi: u64 = 0u64
+            while fi < sp.fit_points.len() {
+                w.write_point3(11i32, sp.fit_points[fi])?
+                fi += 1u64
+            }
+        },
+        .Ray(r) => {
+            w.write_str(0i32, "RAY")?
+            w.write_entity_common(ent.common)?
+            w.write_point3(10i32, r.start)?
+            w.write_vec3(11i32, r.direction)?
+        },
+        .XLine(x) => {
+            w.write_str(0i32, "XLINE")?
+            w.write_entity_common(ent.common)?
+            w.write_point3(10i32, x.point)?
+            w.write_vec3(11i32, x.direction)?
+        },
+    }
+}
+
+/// Emit a complete `Drawing` (HEADER, TABLES, BLOCKS, ENTITIES, EOF) into `w`.
+pub fn DxfWriter.write_drawing(mut w: DxfWriter, d: Drawing) fails { DxfError } {
+    // 1. HEADER
+    w.write_str(0i32, "SECTION")?
+    w.write_str(2i32, "HEADER")?
+
+    w.write_str(9i32, r"$ACADVER")?
+    w.write_str(1i32, d.header.acad_version.as_str())?
+
+    w.write_str(9i32, r"$INSBASE")?
+    w.write_point3(10i32, d.header.insbase)?
+
+    w.write_str(9i32, r"$EXTMIN")?
+    w.write_point3(10i32, d.header.extmin)?
+
+    w.write_str(9i32, r"$EXTMAX")?
+    w.write_point3(10i32, d.header.extmax)?
+
+    w.write_str(9i32, r"$LIMMIN")?
+    w.write_f64(10i32, d.header.limmin.x)?
+    w.write_f64(20i32, d.header.limmin.y)?
+
+    w.write_str(9i32, r"$LIMMAX")?
+    w.write_f64(10i32, d.header.limmax.x)?
+    w.write_f64(20i32, d.header.limmax.y)?
+
+    w.write_str(9i32, r"$MEASUREMENT")?
+    w.write_i16(70i32, d.header.measurement)
+
+    w.write_str(9i32, r"$INSUNITS")?
+    w.write_i16(70i32, d.header.insunits)
+
+    w.write_str(9i32, r"$CLAYER")?
+    w.write_str(8i32, d.header.clayer)?
+
+    w.write_str(0i32, "ENDSEC")?
+
+    // 2. TABLES
+    if !d.line_types.is_empty() || !d.layers.is_empty() || !d.styles.is_empty() || !d.views.is_empty() {
+        w.write_str(0i32, "SECTION")?
+        w.write_str(2i32, "TABLES")?
+
+        if !d.line_types.is_empty() {
+            w.write_str(0i32, "TABLE")?
+            w.write_str(2i32, "LTYPE")?
+            w.write_i16(70i32, d.line_types.len().to_i16())
+            let i: u64 = 0u64
+            while i < d.line_types.len() {
+                w.write_str(0i32, "LTYPE")?
+                w.write_str(2i32, d.line_types[i].name)?
+                w.write_i16(70i32, d.line_types[i].flags)
+                w.write_str(3i32, d.line_types[i].description)?
+                w.write_i16(72i32, 65i16)
+                w.write_i16(73i32, d.line_types[i].dashes.len().to_i16())
+                w.write_f64(40i32, d.line_types[i].pattern_length)?
+                let di: u64 = 0u64
+                while di < d.line_types[i].dashes.len() {
+                    w.write_f64(49i32, d.line_types[i].dashes[di])?
+                    di += 1u64
+                }
+                i += 1u64
+            }
+            w.write_str(0i32, "ENDTAB")?
+        }
+
+        if !d.layers.is_empty() {
+            w.write_str(0i32, "TABLE")?
+            w.write_str(2i32, "LAYER")?
+            w.write_i16(70i32, d.layers.len().to_i16())
+            let i: u64 = 0u64
+            while i < d.layers.len() {
+                w.write_str(0i32, "LAYER")?
+                w.write_str(2i32, d.layers[i].name)?
+                w.write_i16(70i32, d.layers[i].flags)
+                let c_raw: i16 = if d.layers[i].color.raw < 0i16 {
+                    if d.layers[i].color.raw == std.i16.MIN { 7i16 } else { 0i16 - d.layers[i].color.raw }
+                } else {
+                    d.layers[i].color.raw
+                }
+                let signed_c: i16 = if d.layers[i].is_on { c_raw } else { 0i16 - c_raw }
+                w.write_i16(62i32, signed_c)
+                w.write_str(6i32, d.layers[i].line_type)?
+                if d.layers[i].line_weight != 0i16 {
+                    w.write_i16(370i32, d.layers[i].line_weight)
+                }
+                i += 1u64
+            }
+            w.write_str(0i32, "ENDTAB")?
+        }
+
+        if !d.styles.is_empty() {
+            w.write_str(0i32, "TABLE")?
+            w.write_str(2i32, "STYLE")?
+            w.write_i16(70i32, d.styles.len().to_i16())
+            let i: u64 = 0u64
+            while i < d.styles.len() {
+                w.write_str(0i32, "STYLE")?
+                w.write_str(2i32, d.styles[i].name)?
+                w.write_i16(70i32, d.styles[i].flags)
+                w.write_f64(40i32, d.styles[i].text_height)?
+                w.write_f64(41i32, d.styles[i].width_factor)?
+                w.write_f64(50i32, d.styles[i].oblique_angle)?
+                w.write_str(3i32, d.styles[i].primary_font)?
+                if !d.styles[i].big_font.is_empty() {
+                    w.write_str(4i32, d.styles[i].big_font)?
+                }
+                i += 1u64
+            }
+            w.write_str(0i32, "ENDTAB")?
+        }
+
+        if !d.views.is_empty() {
+            w.write_str(0i32, "TABLE")?
+            w.write_str(2i32, "VIEW")?
+            w.write_i16(70i32, d.views.len().to_i16())
+            let i: u64 = 0u64
+            while i < d.views.len() {
+                w.write_str(0i32, "VIEW")?
+                w.write_str(2i32, d.views[i].name)?
+                w.write_i16(70i32, d.views[i].flags)
+                w.write_f64(40i32, d.views[i].height)?
+                w.write_f64(41i32, d.views[i].width)?
+                w.write_f64(10i32, d.views[i].center.x)?
+                w.write_f64(20i32, d.views[i].center.y)?
+                w.write_vec3(11i32, d.views[i].direction)?
+                w.write_point3(12i32, d.views[i].target)?
+                w.write_f64(42i32, d.views[i].lens_length)?
+                w.write_f64(50i32, d.views[i].twist_angle)?
+                i += 1u64
+            }
+            w.write_str(0i32, "ENDTAB")?
+        }
+
+        w.write_str(0i32, "ENDSEC")?
+    }
+
+    // 3. BLOCKS
+    if !d.blocks.is_empty() {
+        w.write_str(0i32, "SECTION")?
+        w.write_str(2i32, "BLOCKS")?
+        let bi: u64 = 0u64
+        while bi < d.blocks.len() {
+            w.write_str(0i32, "BLOCK")?
+            if !d.blocks[bi].handle.is_empty() {
+                w.write_str(5i32, d.blocks[bi].handle)?
+            }
+            w.write_str(8i32, d.blocks[bi].layer)?
+            w.write_str(2i32, d.blocks[bi].name)?
+            w.write_i16(70i32, d.blocks[bi].flags.to_i16())
+            w.write_point3(10i32, d.blocks[bi].base_point)?
+            if !d.blocks[bi].description.is_empty() {
+                w.write_str(4i32, d.blocks[bi].description)?
+            }
+            let ei: u64 = 0u64
+            while ei < d.blocks[bi].entities.len() {
+                w.write_entity(d.blocks[bi].entities[ei])?
+                ei += 1u64
+            }
+            w.write_str(0i32, "ENDBLK")?
+            w.write_str(8i32, d.blocks[bi].layer)?
+            bi += 1u64
+        }
+        w.write_str(0i32, "ENDSEC")?
+    }
+
+    // 4. ENTITIES
+    w.write_str(0i32, "SECTION")?
+    w.write_str(2i32, "ENTITIES")?
+    let i: u64 = 0u64
+    while i < d.entities.len() {
+        w.write_entity(d.entities[i])?
+        i += 1u64
+    }
+    w.write_str(0i32, "ENDSEC")?
+
+    // 5. EOF
+    w.write_str(0i32, "EOF")?
+}
+
+/// Serialize `drawing` to canonical AutoCAD ASCII DXF bytes (`\r\n` line endings).
+pub fn write_dxf_ascii(drawing: Drawing) -> Vec<u8> fails { DxfError } {
+    let est: u64 = 512u64 + drawing.entities.len() * 140u64 + drawing.layers.len() * 64u64
+    let w: DxfWriter = DxfWriter.with_capacity(.Ascii, drawing.header.acad_version, est)
+    w.write_drawing(drawing)?
+    w.into_vec()
+}
+
+/// Serialize `drawing` to canonical AutoCAD Binary DXF bytes (22-byte sentinel + LE pairs).
+pub fn write_dxf_binary(drawing: Drawing) -> Vec<u8> fails { DxfError } {
+    let est: u64 = 256u64 + drawing.entities.len() * 80u64 + drawing.layers.len() * 32u64
+    let w: DxfWriter = DxfWriter.with_capacity(.Binary, drawing.header.acad_version, est)
+    w.write_drawing(drawing)?
+    w.into_vec()
+}

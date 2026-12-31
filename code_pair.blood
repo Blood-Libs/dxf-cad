@@ -1,0 +1,911 @@
+/// Zero-allocation AutoCAD DXF code-pair lexers (`AsciiPairIter` and `BinaryPairIter`),
+/// group-code value-type lookup (`0..=1071`), format auto-detection, and fast exact
+/// single-rounding ASCII numeric parsers (`parse_ascii_i16`, `parse_ascii_i32`,
+/// `parse_ascii_i64`, `parse_ascii_f64`, `parse_hex_u64`).
+///
+/// Both `AsciiPairIter` and `BinaryPairIter` are `@derive(Copy)` and execute with
+/// 0 heap allocations (verified by `@budget(max_heap_allocs: 0)` tests).
+namespace dxf_cad
+
+/// Exact 22-byte sentinel prefix of every Binary DXF file (`"AutoCAD Binary DXF\r\n\x1A\0"`).
+pub const BINARY_DXF_SENTINEL: [u8; 22] = [
+    'A', 'u', 't', 'o', 'C', 'A', 'D', ' ',
+    'B', 'i', 'n', 'a', 'r', 'y', ' ', 'D',
+    'X', 'F', '\r', '\n', 0x1Au8, 0x00u8,
+]
+
+// Exact IEEE-754 f64 powers of 10 (10^0..=10^22 are exact in 53-bit significand).
+const POW10_F64: [f64; 23] = [
+    1.0,
+    10.0,
+    100.0,
+    1000.0,
+    10000.0,
+    100000.0,
+    1000000.0,
+    10000000.0,
+    100000000.0,
+    1000000000.0,
+    10000000000.0,
+    100000000000.0,
+    1000000000000.0,
+    10000000000000.0,
+    100000000000000.0,
+    1000000000000000.0,
+    10000000000000000.0,
+    100000000000000000.0,
+    1000000000000000000.0,
+    10000000000000000000.0,
+    100000000000000000000.0,
+    1000000000000000000000.0,
+    10000000000000000000000.0,
+]
+
+/// DXF container encoding.
+@derive(Copy, Eq, Show)
+pub enum DxfFormat {
+    /// Human-readable ASCII DXF (line-oriented group code / value pairs).
+    Ascii
+    /// AutoCAD Binary DXF (`"AutoCAD Binary DXF\r\n\x1A\0"` sentinel + LE binary pairs).
+    Binary
+}
+
+/// Official DXF value representation determined by the numeric group code (`0..=1071`).
+@derive(Copy, Eq, Show)
+pub enum GroupValueType {
+    /// UTF-8 / ASCII text string (NUL-terminated in Binary DXF).
+    Str
+    /// IEEE-754 64-bit floating-point number (8 bytes LE in Binary DXF).
+    Double
+    /// Signed 16-bit integer (2 bytes LE in Binary DXF).
+    Short
+    /// Signed 32-bit integer (4 bytes LE in Binary DXF).
+    Integer
+    /// Signed 64-bit integer (8 bytes LE in Binary DXF).
+    Long
+    /// Boolean flag (1 byte in R13+ Binary DXF, 2 bytes LE in R12 Binary DXF).
+    Boolean
+    /// Raw binary chunk (hex string in ASCII DXF, 1-byte length + raw bytes in Binary DXF).
+    Binary
+}
+
+/// Map an AutoCAD DXF group code (`0..=1071`) to its official `GroupValueType`, or `.None`
+/// for unassigned codes (matching the AutoCAD DXF Reference and `dxf-rs`'s `ExpectedType`).
+@inline
+pub fn group_value_type(code: i32) -> Option<GroupValueType> {
+    if code < 0i32 || code > 1071i32 {
+        return .None
+    }
+    if code <= 9i32 {
+        return .Some(.Str)
+    }
+    if code <= 59i32 {
+        return .Some(.Double)
+    }
+    if code <= 79i32 {
+        return .Some(.Short)
+    }
+    if code >= 90i32 && code <= 99i32 {
+        return .Some(.Integer)
+    }
+    if (code >= 100i32 && code <= 102i32) || code == 105i32 {
+        return .Some(.Str)
+    }
+    if code >= 110i32 && code <= 149i32 {
+        return .Some(.Double)
+    }
+    if code >= 160i32 && code <= 169i32 {
+        return .Some(.Long)
+    }
+    if code >= 170i32 && code <= 179i32 {
+        return .Some(.Short)
+    }
+    if code >= 210i32 && code <= 239i32 {
+        return .Some(.Double)
+    }
+    if code >= 270i32 && code <= 289i32 {
+        return .Some(.Short)
+    }
+    if code >= 290i32 && code <= 299i32 {
+        return .Some(.Boolean)
+    }
+    if code >= 300i32 && code <= 309i32 {
+        return .Some(.Str)
+    }
+    if code >= 310i32 && code <= 319i32 {
+        return .Some(.Binary)
+    }
+    if code >= 320i32 && code <= 369i32 {
+        return .Some(.Str)
+    }
+    if code >= 370i32 && code <= 389i32 {
+        return .Some(.Short)
+    }
+    if code >= 390i32 && code <= 399i32 {
+        return .Some(.Str)
+    }
+    if code >= 400i32 && code <= 409i32 {
+        return .Some(.Short)
+    }
+    if code >= 410i32 && code <= 419i32 {
+        return .Some(.Str)
+    }
+    if code >= 420i32 && code <= 429i32 {
+        return .Some(.Integer)
+    }
+    if code >= 430i32 && code <= 439i32 {
+        return .Some(.Str)
+    }
+    if code >= 440i32 && code <= 459i32 {
+        return .Some(.Integer)
+    }
+    if code >= 460i32 && code <= 469i32 {
+        return .Some(.Double)
+    }
+    if (code >= 470i32 && code <= 479i32) || code == 480i32 || code == 481i32 {
+        return .Some(.Str)
+    }
+    if code == 999i32 || (code >= 1000i32 && code <= 1009i32) {
+        return .Some(.Str)
+    }
+    if code >= 1010i32 && code <= 1059i32 {
+        return .Some(.Double)
+    }
+    if code >= 1060i32 && code <= 1070i32 {
+        return .Some(.Short)
+    }
+    if code == 1071i32 {
+        return .Some(.Integer)
+    }
+    .None
+}
+
+/// Detect whether `data` starts with a Binary DXF sentinel header (`"AutoCAD Binary DXF"`).
+///
+/// Note: a truncated header starting with `"AutoCAD Binary DXF"` is classified as `.Binary`
+/// so `BinaryPairIter.new` rejects it cleanly with `DxfErrorKind.InvalidBinarySentinel`.
+@inline
+pub fn detect_format(data: [u8]) -> DxfFormat {
+    if data.len() >= 18u64 && std.bytes.eq(data[0u64..18u64], "AutoCAD Binary DXF") {
+        .Binary
+    } else {
+        .Ascii
+    }
+}
+
+/// True when `data` begins with the complete 22-byte Binary DXF sentinel.
+@inline
+pub fn has_full_binary_sentinel(data: [u8]) -> bool {
+    if data.len() < 22u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 22u64 {
+        if data[i] != BINARY_DXF_SENTINEL[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc ASCII Byte Slice Trimming & Numeric Parsers
+// ---------------------------------------------------------------------------
+
+/// Strip leading and trailing ASCII spaces (`' '`) and tabs (`'\t'`).
+@inline(always)
+pub fn trim_ascii_ws(raw: [u8]) -> [u8] {
+    let s: u64 = 0u64
+    let e: u64 = raw.len()
+    while s < e && (raw[s] == ' ' || raw[s] == '\t') {
+        s += 1u64
+    }
+    while e > s && (raw[e - 1u64] == ' ' || raw[e - 1u64] == '\t') {
+        e -= 1u64
+    }
+    raw[s..e]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn u16_to_i16_bits(v: u16) -> i16 {
+    v.to_i16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn u32_to_i32_bits(v: u32) -> i32 {
+    v.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn u64_to_i64_bits(v: u64) -> i64 {
+    v.to_i64()
+}
+
+/// Parse a signed 64-bit decimal integer from raw ASCII bytes (ignoring surrounding spaces/tabs).
+@inline
+pub fn parse_ascii_i64(raw: [u8], line: u64, off: u64) -> i64 fails { DxfError } {
+    let s: [u8] = trim_ascii_ws(raw)
+    let n: u64 = s.len()
+    if n == 0u64 {
+        fail DxfError.at(line, off, .InvalidInteger)
+    }
+    let idx: u64 = 0u64
+    let neg: bool = false
+    let c0: u8 = s[0u64]
+    if c0 == '-' {
+        neg = true
+        idx = 1u64
+    } else if c0 == '+' {
+        idx = 1u64
+    }
+    if idx >= n {
+        fail DxfError.at(line, off, .InvalidInteger)
+    }
+    let limit: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    let limit_div10: u64 = limit / 10u64
+    let limit_rem10: u64 = limit % 10u64
+    let acc: u64 = 0u64
+    while idx < n {
+        let b: u8 = s[idx]
+        if b < '0' || b > '9' {
+            fail DxfError.at(line, off, .InvalidInteger)
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > limit_div10 || (acc == limit_div10 && d > limit_rem10) {
+            fail DxfError.at(line, off, .InvalidInteger)
+        }
+        acc = acc * 10u64 + d
+        idx += 1u64
+    }
+    if neg {
+        if acc == 9_223_372_036_854_775_808u64 {
+            return std.i64.MIN
+        }
+        return 0i64 - acc.to_i64()
+    }
+    acc.to_i64()
+}
+
+/// Parse a signed 32-bit decimal integer from raw ASCII bytes.
+@inline
+pub fn parse_ascii_i32(raw: [u8], line: u64, off: u64) -> i32 fails { DxfError } {
+    let v: i64 = parse_ascii_i64(raw, line, off)?
+    if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+        fail DxfError.at(line, off, .InvalidInteger)
+    }
+    v.to_i32()
+}
+
+/// Parse a signed 16-bit decimal integer from raw ASCII bytes.
+@inline
+pub fn parse_ascii_i16(raw: [u8], line: u64, off: u64) -> i16 fails { DxfError } {
+    let v: i64 = parse_ascii_i64(raw, line, off)?
+    if v < -32_768i64 || v > 32_767i64 {
+        fail DxfError.at(line, off, .InvalidInteger)
+    }
+    v.to_i16()
+}
+
+/// Parse an unsigned 64-bit hexadecimal handle from raw ASCII bytes.
+@inline
+pub fn parse_hex_u64(raw: [u8], line: u64, off: u64) -> u64 fails { DxfError } {
+    let s: [u8] = trim_ascii_ws(raw)
+    let n: u64 = s.len()
+    if n == 0u64 || n > 16u64 {
+        fail DxfError.at(line, off, .InvalidHex)
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s[i]
+        let nib: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            fail DxfError.at(line, off, .InvalidHex)
+        }
+        acc = (acc << 4u64) | nib
+        i += 1u64
+    }
+    acc
+}
+
+/// Strict fallback float parser using `std.num.parse_f64_bytes` for scientific notation
+/// or >53-bit decimal significands.
+@cold
+priv fn parse_ascii_f64_fallback(s: [u8], line: u64, off: u64) -> f64 fails { DxfError } {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    if i < n && (s[i] == '+' || s[i] == '-') {
+        i += 1u64
+    }
+    let digits: u64 = 0u64
+    while i < n && s[i] >= '0' && s[i] <= '9' {
+        digits += 1u64
+        i += 1u64
+    }
+    if i < n && s[i] == '.' {
+        i += 1u64
+        while i < n && s[i] >= '0' && s[i] <= '9' {
+            digits += 1u64
+            i += 1u64
+        }
+    }
+    if digits == 0u64 {
+        fail DxfError.at(line, off, .InvalidFloat)
+    }
+    if i < n && (s[i] == 'e' || s[i] == 'E') {
+        i += 1u64
+        if i < n && (s[i] == '+' || s[i] == '-') {
+            i += 1u64
+        }
+        let exp_digits: u64 = 0u64
+        while i < n && s[i] >= '0' && s[i] <= '9' {
+            exp_digits += 1u64
+            i += 1u64
+        }
+        if exp_digits == 0u64 {
+            fail DxfError.at(line, off, .InvalidFloat)
+        }
+    }
+    if i != n {
+        fail DxfError.at(line, off, .InvalidFloat)
+    }
+    let v: f64 = std.num.parse_f64_bytes(s) catch {
+        std.Malformed { .. } => fail DxfError.at(line, off, .InvalidFloat),
+    }
+    if v != v || v == std.f64.INFINITY || v == std.f64.NEG_INFINITY {
+        fail DxfError.at(line, off, .InvalidFloat)
+    }
+    v
+}
+
+/// Fast zero-allocation `f64` parser from raw ASCII bytes (trimming surrounding spaces/tabs).
+///
+/// Uses an exact single-rounding IEEE-754 `f64` fast path when the decimal significand fits
+/// in 53 bits (`<= 9,007,199,254,740,991`) and fractional digits `<= 22`, falling back to
+/// `std.num.parse_f64_bytes` for longer significands or scientific notation.
+@inline
+pub fn parse_ascii_f64(raw: [u8], line: u64, off: u64) -> f64 fails { DxfError } {
+    let s: [u8] = trim_ascii_ws(raw)
+    let n: u64 = s.len()
+    if n == 0u64 {
+        fail DxfError.at(line, off, .InvalidFloat)
+    }
+    let idx: u64 = 0u64
+    let neg: bool = false
+    let c0: u8 = s[0u64]
+    if c0 == '-' {
+        neg = true
+        idx = 1u64
+    } else if c0 == '+' {
+        idx = 1u64
+    }
+    if idx >= n {
+        fail DxfError.at(line, off, .InvalidFloat)
+    }
+    let mantissa: u64 = 0u64
+    let digits: u64 = 0u64
+    let frac: u64 = 0u64
+    let in_frac: bool = false
+    let exact_ok: bool = true
+
+    while idx < n {
+        let b: u8 = s[idx]
+        if b >= '0' && b <= '9' {
+            digits += 1u64
+            let d: u64 = (b - '0').to_u64()
+            if exact_ok {
+                if mantissa <= 900_719_925_474_099u64 {
+                    let next_m: u64 = mantissa * 10u64 + d
+                    if next_m <= 9_007_199_254_740_991u64 {
+                        mantissa = next_m
+                    } else {
+                        exact_ok = false
+                    }
+                } else {
+                    exact_ok = false
+                }
+            }
+            if in_frac {
+                frac += 1u64
+                if frac > 22u64 {
+                    exact_ok = false
+                }
+            }
+            idx += 1u64
+        } else if b == '.' && !in_frac {
+            in_frac = true
+            idx += 1u64
+        } else {
+            return parse_ascii_f64_fallback(s, line, off)?
+        }
+    }
+
+    if digits == 0u64 {
+        fail DxfError.at(line, off, .InvalidFloat)
+    }
+    if !exact_ok {
+        return parse_ascii_f64_fallback(s, line, off)?
+    }
+    if mantissa == 0u64 {
+        return if neg { std.f64.from_bits(0x8000_0000_0000_0000u64) } else { 0.0 }
+    }
+    let mag: f64 = if frac == 0u64 {
+        mantissa.to_f64()
+    } else {
+        mantissa.to_f64() / POW10_F64[frac]
+    }
+    if neg { -mag } else { mag }
+}
+
+/// Decode a DXF string byte slice into an owned `str` (UTF-8 fast path with 0 heap allocations
+/// for `<= 23` B inline strings, falling back to `std.text.from_windows_1252` for legacy
+/// pre-R2007 AutoCAD Windows-1252 strings).
+@inline
+pub fn decode_dxf_str(raw: [u8]) -> str {
+    std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => std.text.from_windows_1252(raw),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc ASCII Code-Pair Lexer (`CodePairView`, `AsciiPairIter`)
+// ---------------------------------------------------------------------------
+
+/// Borrowed zero-allocation view of a single ASCII DXF `(code, value)` pair.
+@derive(Copy)
+pub struct CodePairView {
+    pub code: i32
+    pub raw_value: [u8]
+    pub line: u64
+    pub offset: u64
+    pub val_offset: u64
+}
+
+/// Parse `p.raw_value` as `i16`.
+@inline(always)
+pub fn CodePairView.as_i16(p: CodePairView) -> i16 fails { DxfError } {
+    parse_ascii_i16(p.raw_value, p.line, p.offset)?
+}
+
+/// Parse `p.raw_value` as `i32`.
+@inline(always)
+pub fn CodePairView.as_i32(p: CodePairView) -> i32 fails { DxfError } {
+    parse_ascii_i32(p.raw_value, p.line, p.offset)?
+}
+
+/// Parse `p.raw_value` as `i64`.
+@inline(always)
+pub fn CodePairView.as_i64(p: CodePairView) -> i64 fails { DxfError } {
+    parse_ascii_i64(p.raw_value, p.line, p.offset)?
+}
+
+/// Parse `p.raw_value` as `f64`.
+@inline(always)
+pub fn CodePairView.as_f64(p: CodePairView) -> f64 fails { DxfError } {
+    parse_ascii_f64(p.raw_value, p.line, p.offset)?
+}
+
+/// Parse `p.raw_value` as DXF boolean (`0` = false, non-zero = true).
+@inline(always)
+pub fn CodePairView.as_bool(p: CodePairView) -> bool fails { DxfError } {
+    parse_ascii_i16(p.raw_value, p.line, p.offset)? != 0i16
+}
+
+/// Decode `p.raw_value` as owned `str` (preserving spaces).
+@inline(always)
+pub fn CodePairView.as_str(p: CodePairView) -> str {
+    decode_dxf_str(p.raw_value)
+}
+
+/// Zero-allocation exact equality check against an ASCII string literal.
+@inline(always)
+pub fn CodePairView.value_eq(p: CodePairView, lit: str) -> bool {
+    std.bytes.eq(p.raw_value, lit)
+}
+
+/// Zero-allocation ASCII DXF code-pair iterator over `[u8]`.
+///
+/// Handles LF (`\n`), CRLF (`\r\n`), optional leading UTF-8 BOM, whitespace around group
+/// codes, preserved spaces in string values, and 1-step zero-alloc `rewind`.
+@derive(Copy)
+pub struct AsciiPairIter {
+    priv data: [u8]
+    priv pos: u64
+    priv line: u64
+    priv prev_pos: u64
+    priv prev_line: u64
+}
+
+/// Create a new `AsciiPairIter` starting at byte 0 (skipping an optional UTF-8 BOM).
+@inline
+pub fn AsciiPairIter.new(data: [u8]) -> AsciiPairIter {
+    let start: u64 = if data.len() >= 3u64
+        && data[0u64] == 0xEFu8
+        && data[1u64] == 0xBBu8
+        && data[2u64] == 0xBFu8
+    {
+        3u64
+    } else {
+        0u64
+    }
+    AsciiPairIter {
+        data,
+        pos: start,
+        line: 1u64,
+        prev_pos: start,
+        prev_line: 1u64,
+    }
+}
+
+/// Current byte offset in the underlying ASCII stream.
+@inline(always)
+pub fn AsciiPairIter.pos(it: AsciiPairIter) -> u64 {
+    it.pos
+}
+
+/// Current 1-indexed line number in the underlying ASCII stream.
+@inline(always)
+pub fn AsciiPairIter.line(it: AsciiPairIter) -> u64 {
+    it.line
+}
+
+/// Rewind the iterator by one pair so the last returned pair is yielded again (zero allocations).
+@inline(always)
+pub fn AsciiPairIter.rewind(mut it: AsciiPairIter) {
+    it.pos = it.prev_pos
+    it.line = it.prev_line
+}
+
+/// Fast inline decimal parser for already-trimmed group codes (`0..=1071`).
+@inline(always)
+priv fn parse_group_code_fast(s: [u8], line: u64, off: u64) -> i32 fails { DxfError } {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        fail DxfError.at(line, off, .InvalidGroupCode)
+    }
+    let idx: u64 = 0u64
+    let neg: bool = false
+    if s[0u64] == '-' {
+        neg = true
+        idx = 1u64
+    } else if s[0u64] == '+' {
+        idx = 1u64
+    }
+    if idx >= n {
+        fail DxfError.at(line, off, .InvalidGroupCode)
+    }
+    let acc: i32 = 0i32
+    while idx < n {
+        let b: u8 = s[idx]
+        if b < '0' || b > '9' {
+            fail DxfError.at(line, off, .InvalidGroupCode)
+        }
+        if acc > 100_000i32 {
+            fail DxfError.at(line, off, .InvalidGroupCode)
+        }
+        acc = acc * 10i32 + (b - '0').to_i32()
+        idx += 1u64
+    }
+    let code: i32 = if neg { 0i32 - acc } else { acc }
+    if group_value_type(code) is .None {
+        fail DxfError.at(line, off, .UnknownGroupCode { code })
+    }
+    code
+}
+
+/// Read the next `(code, raw_value)` pair from the ASCII DXF stream without allocating.
+///
+/// Automatically skips group code `999` comment pairs when `skip_comments` is true; use
+/// `next_raw` if you want to observe `999` comment pairs directly.
+@inline
+pub fn AsciiPairIter.next_raw(mut it: AsciiPairIter) -> Option<CodePairView> fails { DxfError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    if it.pos >= n {
+        return .None
+    }
+
+    // Read code line
+    let code_start: u64 = it.pos
+    let code_line_num: u64 = it.line
+    it.prev_pos = code_start
+    it.prev_line = code_line_num
+    let nl1: u64 = std.bytes.find_byte(data, code_start, n, '\n')
+    let code_end: u64 = if nl1 < n {
+        if nl1 > code_start && data[nl1 - 1u64] == '\r' { nl1 - 1u64 } else { nl1 }
+    } else {
+        if n > code_start && data[n - 1u64] == '\r' { n - 1u64 } else { n }
+    }
+    let code_slice: [u8] = data[code_start..code_end]
+    let trimmed_code: [u8] = trim_ascii_ws(code_slice)
+    if trimmed_code.len() == 0u64 {
+        // Trailing blank line at EOF -> clean end of stream; blank line mid-stream -> invalid code
+        let after_nl1: u64 = if nl1 < n { nl1 + 1u64 } else { n }
+        let rem: [u8] = trim_ascii_ws(data[after_nl1..n])
+        if rem.len() == 0u64 || (rem.len() == 1u64 && (rem[0u64] == '\n' || rem[0u64] == '\r')) {
+            it.pos = n
+            return .None
+        }
+        fail DxfError.at(code_line_num, code_start, .InvalidGroupCode)
+    }
+    let code: i32 = parse_group_code_fast(trimmed_code, code_line_num, code_start)?
+
+    // Must have a following value line
+    if nl1 >= n {
+        it.pos = n
+        fail DxfError.at(code_line_num, code_start, .UnexpectedEof)
+    }
+    let val_start: u64 = nl1 + 1u64
+    if val_start >= n {
+        // Code line ended at EOF with no value line
+        it.pos = n
+        fail DxfError.at(code_line_num + 1u64, val_start, .UnexpectedEof)
+    }
+
+    // Read value line (preserving leading/trailing spaces!)
+    let nl2: u64 = std.bytes.find_byte(data, val_start, n, '\n')
+    let val_end: u64 = if nl2 < n {
+        if nl2 > val_start && data[nl2 - 1u64] == '\r' { nl2 - 1u64 } else { nl2 }
+    } else {
+        if n > val_start && data[n - 1u64] == '\r' { n - 1u64 } else { n }
+    }
+    it.pos = if nl2 < n { nl2 + 1u64 } else { n }
+    it.line = code_line_num + 2u64
+
+    .Some(CodePairView {
+        code,
+        raw_value: data[val_start..val_end],
+        line: code_line_num,
+        offset: code_start,
+        val_offset: val_start,
+    })
+}
+
+/// Read the next non-comment (`code != 999`) code pair from the ASCII DXF stream.
+@inline
+pub fn AsciiPairIter.next(mut it: AsciiPairIter) -> Option<CodePairView> fails { DxfError } {
+    while true {
+        let opt: Option<CodePairView> = it.next_raw()?
+        match opt {
+            .None => return .None,
+            .Some(pair) => {
+                if pair.code != 999i32 {
+                    return .Some(pair)
+                }
+            },
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Binary DXF Code-Pair Lexer (`BinaryPairValue`, `BinaryPairView`, `BinaryPairIter`)
+// ---------------------------------------------------------------------------
+
+/// Typed zero-allocation value decoded directly from a Binary DXF stream.
+@derive(Copy)
+pub enum BinaryPairValue {
+    /// NUL-terminated string payload slice directly into the source buffer.
+    Str([u8])
+    /// IEEE-754 little-endian `f64`.
+    Double(f64)
+    /// Little-endian `i16`.
+    Short(i16)
+    /// Little-endian `i32`.
+    Integer(i32)
+    /// Little-endian `i64`.
+    Long(i64)
+    /// Boolean flag (`u8 != 0` in R13+, `i16 != 0` in pre-R13).
+    Boolean(bool)
+    /// Length-prefixed raw binary chunk slice directly into the source buffer.
+    Binary([u8])
+}
+
+/// Zero-allocation Binary DXF `(code, value)` pair view.
+@derive(Copy)
+pub struct BinaryPairView {
+    pub code: i32
+    pub value: BinaryPairValue
+    pub offset: u64
+    pub val_offset: u64
+}
+
+/// Zero-allocation Binary DXF code-pair iterator over `[u8]`.
+///
+/// Validates the 22-byte `"AutoCAD Binary DXF\r\n\x1A\0"` sentinel and automatically detects
+/// pre-R13 (`AC1009`, 1-byte / 3-byte group codes, 2-byte booleans) vs post-R13 (`AC1012+`,
+/// 2-byte LE group codes, 1-byte booleans) on the first pair.
+@derive(Copy)
+pub struct BinaryPairIter {
+    priv data: [u8]
+    priv pos: u64
+    priv prev_pos: u64
+    priv size_detected: bool
+    priv two_byte_codes: bool
+}
+
+/// Construct a `BinaryPairIter` after strictly verifying the 22-byte Binary DXF sentinel.
+pub fn BinaryPairIter.new(data: [u8]) -> BinaryPairIter fails { DxfError } {
+    if !has_full_binary_sentinel(data) {
+        fail DxfError.at_offset(0u64, .InvalidBinarySentinel)
+    }
+    BinaryPairIter {
+        data,
+        pos: 22u64,
+        prev_pos: 22u64,
+        size_detected: false,
+        two_byte_codes: false,
+    }
+}
+
+/// Current byte offset in the Binary DXF buffer.
+@inline(always)
+pub fn BinaryPairIter.pos(it: BinaryPairIter) -> u64 {
+    it.pos
+}
+
+/// True once the lexer has determined that group codes are 2-byte LE (R13 / `AC1012+`).
+@inline(always)
+pub fn BinaryPairIter.uses_two_byte_codes(it: BinaryPairIter) -> bool {
+    it.two_byte_codes
+}
+
+/// Rewind the iterator by one pair so the last returned pair is yielded again (zero allocations).
+@inline(always)
+pub fn BinaryPairIter.rewind(mut it: BinaryPairIter) {
+    it.pos = it.prev_pos
+}
+
+/// Read the next typed pair from the Binary DXF stream without allocating.
+pub fn BinaryPairIter.next_raw(mut it: BinaryPairIter) -> Option<BinaryPairView> fails { DxfError } {
+    let data: [u8] = it.data
+    let n: u64 = data.len()
+    let start: u64 = it.pos
+    if start >= n {
+        return .None
+    }
+    it.prev_pos = start
+
+    // Auto-detect pre-R13 (1-byte code) vs post-R13 (2-byte LE code) on the very first pair:
+    // If first pair begins with [0x00, 0x00], code 0 is 2 bytes LE (first pair is 0/"SECTION").
+    if !it.size_detected {
+        if start + 1u64 < n && data[start] == 0u8 && data[start + 1u64] == 0u8 {
+            it.two_byte_codes = true
+        }
+        it.size_detected = true
+    }
+
+    // Decode group code
+    let code: i32 = 0i32
+    if it.two_byte_codes {
+        if n - it.pos < 2u64 {
+            fail DxfError.at_offset(start, .TruncatedBinaryValue)
+        }
+        code = u16_to_i16_bits(std.bytes.load_u16_le(data, it.pos)).to_i32()
+        it.pos += 2u64
+    } else {
+        let b0: u8 = data[it.pos]
+        it.pos += 1u64
+        if b0 == 255u8 {
+            if n - it.pos < 2u64 {
+                fail DxfError.at_offset(start, .TruncatedBinaryValue)
+            }
+            code = u16_to_i16_bits(std.bytes.load_u16_le(data, it.pos)).to_i32()
+            it.pos += 2u64
+        } else {
+            code = b0.to_i32()
+        }
+    }
+
+    let .Some(vtype) = group_value_type(code) else {
+        fail DxfError.at_offset(start, .UnknownGroupCode { code })
+    }
+
+    // Decode typed binary payload
+    let val_start: u64 = it.pos
+    let val: BinaryPairValue = match vtype {
+        .Str => {
+            let nul: u64 = std.bytes.find_byte(data, it.pos, n, 0u8)
+            if nul >= n {
+                fail DxfError.at_offset(it.pos, .TruncatedBinaryValue)
+            }
+            let slice: [u8] = data[it.pos..nul]
+            it.pos = nul + 1u64
+            .Str(slice)
+        },
+        .Double => {
+            if n - it.pos < 8u64 {
+                fail DxfError.at_offset(it.pos, .TruncatedBinaryValue)
+            }
+            let bits: u64 = std.bytes.load_u64_le(data, it.pos)
+            it.pos += 8u64
+            let f: f64 = std.f64.from_bits(bits)
+            if f != f || f == std.f64.INFINITY || f == std.f64.NEG_INFINITY {
+                fail DxfError.at_offset(start, .InvalidFloat)
+            }
+            .Double(f)
+        },
+        .Short => {
+            if n - it.pos < 2u64 {
+                fail DxfError.at_offset(it.pos, .TruncatedBinaryValue)
+            }
+            let v: i16 = u16_to_i16_bits(std.bytes.load_u16_le(data, it.pos))
+            it.pos += 2u64
+            .Short(v)
+        },
+        .Integer => {
+            if n - it.pos < 4u64 {
+                fail DxfError.at_offset(it.pos, .TruncatedBinaryValue)
+            }
+            let v: i32 = u32_to_i32_bits(std.bytes.load_u32_le(data, it.pos))
+            it.pos += 4u64
+            .Integer(v)
+        },
+        .Long => {
+            if n - it.pos < 8u64 {
+                fail DxfError.at_offset(it.pos, .TruncatedBinaryValue)
+            }
+            let v: i64 = u64_to_i64_bits(std.bytes.load_u64_le(data, it.pos))
+            it.pos += 8u64
+            .Long(v)
+        },
+        .Boolean => {
+            if it.two_byte_codes {
+                if n - it.pos < 1u64 {
+                    fail DxfError.at_offset(it.pos, .TruncatedBinaryValue)
+                }
+                let b: bool = data[it.pos] != 0u8
+                it.pos += 1u64
+                .Boolean(b)
+            } else {
+                if n - it.pos < 2u64 {
+                    fail DxfError.at_offset(it.pos, .TruncatedBinaryValue)
+                }
+                let v: i16 = u16_to_i16_bits(std.bytes.load_u16_le(data, it.pos))
+                it.pos += 2u64
+                .Boolean(v != 0i16)
+            }
+        },
+        .Binary => {
+            if n - it.pos < 1u64 {
+                fail DxfError.at_offset(it.pos, .TruncatedBinaryValue)
+            }
+            let chunk_len: u64 = data[it.pos].to_u64()
+            it.pos += 1u64
+            if n - it.pos < chunk_len {
+                fail DxfError.at_offset(it.pos, .TruncatedBinaryValue)
+            }
+            let slice: [u8] = data[it.pos..it.pos + chunk_len]
+            it.pos += chunk_len
+            .Binary(slice)
+        },
+    }
+
+    .Some(BinaryPairView { code, value: val, offset: start, val_offset: val_start })
+}
+
+/// Read the next non-comment (`code != 999`) pair from the Binary DXF stream.
+@inline
+pub fn BinaryPairIter.next(mut it: BinaryPairIter) -> Option<BinaryPairView> fails { DxfError } {
+    while true {
+        let opt: Option<BinaryPairView> = it.next_raw()?
+        match opt {
+            .None => return .None,
+            .Some(pair) => {
+                if pair.code != 999i32 {
+                    return .Some(pair)
+                }
+            },
+        }
+    }
+    .None
+}

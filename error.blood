@@ -1,0 +1,73 @@
+/// Zero-allocation error taxonomy for AutoCAD DXF (ASCII and Binary) lexing, parsing,
+/// validation, and encoding.
+///
+/// Both `DxfErrorKind` and `DxfError` are `@derive(Copy, Eq, Show)` with zero heap
+/// allocations so streaming lexers (`AsciiPairIter`, `BinaryPairIter`, `EntityStreamCursor`)
+/// remain allocation-free on both success and error paths.
+namespace dxf_cad
+
+/// Specific kind of recoverable AutoCAD DXF syntax, structure, or encoding error.
+@derive(Copy, Eq, Show)
+pub enum DxfErrorKind {
+    /// Input ended unexpectedly before completing a code pair, section, table, block, or entity.
+    UnexpectedEof
+    /// ASCII group code line was not a valid decimal integer.
+    InvalidGroupCode
+    /// Group code integer is outside the official AutoCAD DXF group-code specification (`0..=1071`).
+    UnknownGroupCode { pub code: i32 }
+    /// Integer value was malformed or out of range for the target DXF group code type.
+    InvalidInteger
+    /// Floating-point value was malformed or non-finite.
+    InvalidFloat
+    /// Hexadecimal handle or binary chunk value contained invalid hex digits.
+    InvalidHex
+    /// Binary DXF file header did not match the 22-byte `"AutoCAD Binary DXF\r\n\x1A\0"` sentinel.
+    InvalidBinarySentinel
+    /// Binary DXF stream ended inside a group code, fixed-width scalar, string, or binary chunk.
+    TruncatedBinaryValue
+    /// Expected `0 / SECTION` or `0 / EOF` at the top level of a DXF stream.
+    ExpectedSection
+    /// Expected `2 / <SECTION_NAME>` immediately after `0 / SECTION`.
+    ExpectedSectionName
+    /// Section did not terminate cleanly with `0 / ENDSEC`.
+    ExpectedEndSec
+    /// Expected `2 / <TABLE_NAME>` immediately after `0 / TABLE`.
+    ExpectedTableName
+    /// Table did not terminate cleanly with `0 / ENDTAB`.
+    ExpectedEndTab
+    /// Block did not terminate cleanly with `0 / ENDBLK`.
+    ExpectedEndBlk
+    /// Encountered a code pair incompatible with the active section, table, or entity.
+    UnexpectedCodePair { pub code: i32 }
+    /// Encoded binary chunk exceeded the 255-byte Binary DXF length prefix limit.
+    BinaryChunkTooLong
+    /// Input had invalid control/string content for canonical DXF emission.
+    InvalidWriterValue
+}
+
+/// Recoverable AutoCAD DXF error carrying a 1-indexed ASCII `line` (`0` for binary or
+/// standalone errors) and byte `offset` into the input stream.
+@derive(Copy, Eq, Show)
+pub struct DxfError {
+    pub line: u64
+    pub offset: u64
+    pub kind: DxfErrorKind
+}
+
+/// Construct a `DxfError` with both 1-indexed line number and byte offset.
+@inline(always)
+pub fn DxfError.at(line: u64, offset: u64, kind: DxfErrorKind) -> DxfError {
+    DxfError { line, offset, kind }
+}
+
+/// Construct a `DxfError` at a byte offset in a binary stream (`line == 0`).
+@inline(always)
+pub fn DxfError.at_offset(offset: u64, kind: DxfErrorKind) -> DxfError {
+    DxfError { line: 0u64, offset, kind }
+}
+
+/// Construct a standalone `DxfError` without stream coordinates.
+@inline(always)
+pub fn DxfError.new(kind: DxfErrorKind) -> DxfError {
+    DxfError { line: 0u64, offset: 0u64, kind }
+}

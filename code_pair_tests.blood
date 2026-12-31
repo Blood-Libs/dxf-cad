@@ -1,0 +1,377 @@
+/// Unit tests for zero-allocation ASCII & Binary DXF lexers (`AsciiPairIter`, `BinaryPairIter`),
+/// group-code type classification (`0..=1071`), fast numeric parsers, and error rejection.
+namespace dxf_cad
+
+test "group_value_type_all_official_ranges" {
+    assert group_value_type(0i32) == .Some(.Str)
+    assert group_value_type(9i32) == .Some(.Str)
+    assert group_value_type(10i32) == .Some(.Double)
+    assert group_value_type(39i32) == .Some(.Double)
+    assert group_value_type(40i32) == .Some(.Double)
+    assert group_value_type(59i32) == .Some(.Double)
+    assert group_value_type(60i32) == .Some(.Short)
+    assert group_value_type(79i32) == .Some(.Short)
+    assert group_value_type(90i32) == .Some(.Integer)
+    assert group_value_type(99i32) == .Some(.Integer)
+    assert group_value_type(100i32) == .Some(.Str)
+    assert group_value_type(102i32) == .Some(.Str)
+    assert group_value_type(105i32) == .Some(.Str)
+    assert group_value_type(110i32) == .Some(.Double)
+    assert group_value_type(149i32) == .Some(.Double)
+    assert group_value_type(160i32) == .Some(.Long)
+    assert group_value_type(169i32) == .Some(.Long)
+    assert group_value_type(170i32) == .Some(.Short)
+    assert group_value_type(210i32) == .Some(.Double)
+    assert group_value_type(239i32) == .Some(.Double)
+    assert group_value_type(270i32) == .Some(.Short)
+    assert group_value_type(289i32) == .Some(.Short)
+    assert group_value_type(290i32) == .Some(.Boolean)
+    assert group_value_type(299i32) == .Some(.Boolean)
+    assert group_value_type(300i32) == .Some(.Str)
+    assert group_value_type(310i32) == .Some(.Binary)
+    assert group_value_type(319i32) == .Some(.Binary)
+    assert group_value_type(320i32) == .Some(.Str)
+    assert group_value_type(370i32) == .Some(.Short)
+    assert group_value_type(390i32) == .Some(.Str)
+    assert group_value_type(400i32) == .Some(.Short)
+    assert group_value_type(410i32) == .Some(.Str)
+    assert group_value_type(420i32) == .Some(.Integer)
+    assert group_value_type(430i32) == .Some(.Str)
+    assert group_value_type(440i32) == .Some(.Integer)
+    assert group_value_type(450i32) == .Some(.Integer)
+    assert group_value_type(460i32) == .Some(.Double)
+    assert group_value_type(470i32) == .Some(.Str)
+    assert group_value_type(480i32) == .Some(.Str)
+    assert group_value_type(481i32) == .Some(.Str)
+    assert group_value_type(999i32) == .Some(.Str)
+    assert group_value_type(1000i32) == .Some(.Str)
+    assert group_value_type(1010i32) == .Some(.Double)
+    assert group_value_type(1059i32) == .Some(.Double)
+    assert group_value_type(1060i32) == .Some(.Short)
+    assert group_value_type(1070i32) == .Some(.Short)
+    assert group_value_type(1071i32) == .Some(.Integer)
+
+    // Unassigned / out-of-range codes
+    assert group_value_type(-1i32) == .None
+    assert group_value_type(80i32) == .None
+    assert group_value_type(103i32) == .None
+    assert group_value_type(150i32) == .None
+    assert group_value_type(250i32) == .None
+    assert group_value_type(500i32) == .None
+    assert group_value_type(1072i32) == .None
+}
+
+test "ascii_lexer_lf_crlf_bom_and_preserved_spaces" {
+    let raw_lf: str = "  0\nSECTION\n  1\n  keep leading and trailing spaces  \n  1\n\n 10\n  -12.375 \n999\nignored comment\n  0\nEOF"
+    let it: AsciiPairIter = AsciiPairIter.new(raw_lf)
+
+    let .Some(p0) = it.next()? else { assert false; return }
+    assert p0.code == 0i32
+    assert p0.value_eq("SECTION")
+
+    let .Some(p1) = it.next()? else { assert false; return }
+    assert p1.code == 1i32
+    assert p1.as_str() == "  keep leading and trailing spaces  "
+
+    let .Some(p2) = it.next()? else { assert false; return }
+    assert p2.code == 1i32
+    assert p2.as_str() == ""
+
+    let .Some(p3) = it.next()? else { assert false; return }
+    assert p3.code == 10i32
+    assert std.f64.to_bits(p3.as_f64()?) == std.f64.to_bits(-12.375)
+
+    // Comment 999 was skipped by next()
+    let .Some(p4) = it.next()? else { assert false; return }
+    assert p4.code == 0i32
+    assert p4.value_eq("EOF")
+    assert it.next()? is .None
+
+    // UTF-8 BOM + CRLF + next_raw observes 999 comment
+    let bom_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_buf.push_byte(0xEFu8)
+    bom_buf.push_byte(0xBBu8)
+    bom_buf.push_byte(0xBFu8)
+    bom_buf.push_str("999\r\nDXF comment\r\n  0\r\nEOF\r\n")
+    let it2: AsciiPairIter = AsciiPairIter.new(bom_buf.view_of())
+    let .Some(c0) = it2.next_raw()? else { assert false; return }
+    assert c0.code == 999i32
+    assert c0.as_str() == "DXF comment"
+    let .Some(c1) = it2.next_raw()? else { assert false; return }
+    assert c1.code == 0i32
+    assert c1.value_eq("EOF")
+}
+
+test "ascii_lexer_rewind_repeats_last_pair" {
+    let raw: str = "  0\nSECTION\n  2\nHEADER\n  0\nENDSEC\n"
+    let it: AsciiPairIter = AsciiPairIter.new(raw)
+
+    let .Some(p0) = it.next()? else { assert false; return }
+    assert p0.code == 0i32
+    assert p0.value_eq("SECTION")
+
+    let .Some(p1) = it.next()? else { assert false; return }
+    assert p1.code == 2i32
+    assert p1.value_eq("HEADER")
+
+    it.rewind()
+    let .Some(p1_again) = it.next()? else { assert false; return }
+    assert p1_again.code == 2i32
+    assert p1_again.value_eq("HEADER")
+    assert p1_again.line == p1.line
+    assert p1_again.offset == p1.offset
+
+    let .Some(p2) = it.next()? else { assert false; return }
+    assert p2.code == 0i32
+    assert p2.value_eq("ENDSEC")
+}
+
+test "numeric_parsers_integers_floats_and_hex" {
+    assert parse_ascii_i16("  -32768 ", 1u64, 0u64)? == -32768i16
+    assert parse_ascii_i16("32767", 1u64, 0u64)? == 32767i16
+    assert parse_ascii_i32(" -2147483648 ", 1u64, 0u64)? == -2_147_483_648i32
+    assert parse_ascii_i32("+2147483647", 1u64, 0u64)? == 2_147_483_647i32
+    assert parse_ascii_i64("-9223372036854775808", 1u64, 0u64)? == std.i64.MIN
+    assert parse_ascii_i64("9223372036854775807", 1u64, 0u64)? == std.i64.MAX
+
+    // Fast path + scientific fallback + negative zero
+    assert std.f64.to_bits(parse_ascii_f64("0.0", 1u64, 0u64)?) == std.f64.to_bits(0.0)
+    assert std.f64.to_bits(parse_ascii_f64("-0.0", 1u64, 0u64)?) == 0x8000_0000_0000_0000u64
+    assert std.f64.to_bits(parse_ascii_f64("  1234.625 ", 1u64, 0u64)?) == std.f64.to_bits(1234.625)
+    assert std.f64.to_bits(parse_ascii_f64("1.5e-4", 1u64, 0u64)?) == std.f64.to_bits(0.00015)
+    assert std.f64.to_bits(parse_ascii_f64("-2.25E+3", 1u64, 0u64)?) == std.f64.to_bits(-2250.0)
+
+    // Hex handles
+    assert parse_hex_u64("0", 1u64, 0u64)? == 0u64
+    assert parse_hex_u64("  1aF0  ", 1u64, 0u64)? == 0x1AF0u64
+    assert parse_hex_u64("FFFFFFFFFFFFFFFF", 1u64, 0u64)? == std.u64.MAX
+
+    // Invalid rejections
+    assert (try parse_ascii_i16("32768", 1u64, 0u64)) is .Err(_)
+    assert (try parse_ascii_i32("abc", 1u64, 0u64)) is .Err(_)
+    assert (try parse_ascii_f64("NaN", 1u64, 0u64)) is .Err(_)
+    assert (try parse_ascii_f64("inf", 1u64, 0u64)) is .Err(_)
+    assert (try parse_ascii_f64("1.2.3", 1u64, 0u64)) is .Err(_)
+    assert (try parse_ascii_f64("1e", 1u64, 0u64)) is .Err(_)
+    assert (try parse_hex_u64("ZZ", 1u64, 0u64)) is .Err(_)
+}
+
+test "decode_dxf_str_utf8_and_windows_1252_fallback" {
+    assert decode_dxf_str("WALLS_01") == "WALLS_01"
+    // UTF-8 accented Portuguese
+    assert decode_dxf_str("Fundação") == "Fundação"
+    // Raw Windows-1252 bytes: 0xB0 (°), 0x80 (€)
+    let cp1252: [u8; 4] = ['9', '0', 0xB0u8, 0x80u8]
+    let decoded: str = decode_dxf_str(cp1252)
+    assert decoded == "90°€"
+}
+
+test "binary_lexer_r2000_all_value_types" {
+    let w: DxfWriter = DxfWriter.new(.Binary, .Ac1015)
+    w.write_str(0i32, "SECTION")?
+    w.write_str(2i32, "TEST")?
+    w.write_f64(10i32, -42.375)?
+    w.write_i16(62i32, -7i16)
+    w.write_i32(90i32, 123_456i32)
+    w.write_i64(160i32, -9_876_543_210i64)
+    w.write_bool(290i32, true)
+    w.write_bool(291i32, false)
+    let chunk: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    w.write_binary(310i32, chunk)?
+    w.write_str(999i32, "binary comment")?
+    w.write_str(0i32, "EOF")?
+
+    let raw: [u8] = w.as_bytes()
+    assert detect_format(raw) == .Binary
+    assert has_full_binary_sentinel(raw)
+
+    let it: BinaryPairIter = BinaryPairIter.new(raw)?
+    let .Some(p0) = it.next()? else { assert false; return }
+    assert it.uses_two_byte_codes()
+    assert p0.code == 0i32
+    assert p0.value is .Str(s0) && std.bytes.eq(s0, "SECTION")
+
+    let .Some(p1) = it.next()? else { assert false; return }
+    assert p1.code == 2i32
+    assert p1.value is .Str(s1) && std.bytes.eq(s1, "TEST")
+
+    let .Some(p2) = it.next()? else { assert false; return }
+    assert p2.code == 10i32
+    assert p2.value is .Double(f) && std.f64.to_bits(f) == std.f64.to_bits(-42.375)
+
+    let .Some(p3) = it.next()? else { assert false; return }
+    assert p3.code == 62i32
+    assert p3.value is .Short(sv) && sv == -7i16
+
+    let .Some(p4) = it.next()? else { assert false; return }
+    assert p4.code == 90i32
+    assert p4.value is .Integer(iv) && iv == 123_456i32
+
+    let .Some(p5) = it.next()? else { assert false; return }
+    assert p5.code == 160i32
+    assert p5.value is .Long(lv) && lv == -9_876_543_210i64
+
+    let .Some(p6) = it.next()? else { assert false; return }
+    assert p6.code == 290i32
+    assert p6.value is .Boolean(b1) && b1
+
+    let .Some(p7) = it.next()? else { assert false; return }
+    assert p7.code == 291i32
+    assert p7.value is .Boolean(b2) && !b2
+
+    let .Some(p8) = it.next()? else { assert false; return }
+    assert p8.code == 310i32
+    assert p8.value is .Binary(bin) && bin.len() == 4u64 && bin[0u64] == 0xDEu8 && bin[3u64] == 0xEFu8
+
+    // Comment 999 skipped by next(), landing on EOF
+    let .Some(p9) = it.next()? else { assert false; return }
+    assert p9.code == 0i32
+    assert p9.value is .Str(se) && std.bytes.eq(se, "EOF")
+    assert it.next()? is .None
+}
+
+test "binary_lexer_r12_one_byte_and_extended_codes" {
+    let w: DxfWriter = DxfWriter.new(.Binary, .Ac1009)
+    w.write_str(0i32, "SECTION")?
+    w.write_i16(370i32, 25i16) // code >= 255 uses [0xFF, i16_le] in R12
+    w.write_bool(290i32, true) // 2-byte LE boolean in R12
+    w.write_str(1000i32, "xdata_str")?
+    w.write_str(0i32, "EOF")?
+
+    let it: BinaryPairIter = BinaryPairIter.new(w.as_bytes())?
+    let .Some(p0) = it.next()? else { assert false; return }
+    assert !it.uses_two_byte_codes()
+    assert p0.code == 0i32
+
+    let .Some(p1) = it.next()? else { assert false; return }
+    assert p1.code == 370i32
+    assert p1.value is .Short(lw) && lw == 25i16
+
+    let .Some(p2) = it.next()? else { assert false; return }
+    assert p2.code == 290i32
+    assert p2.value is .Boolean(b) && b
+
+    let .Some(p3) = it.next()? else { assert false; return }
+    assert p3.code == 1000i32
+    assert p3.value is .Str(xs) && std.bytes.eq(xs, "xdata_str")
+
+    it.rewind()
+    let .Some(p3_again) = it.next()? else { assert false; return }
+    assert p3_again.code == 1000i32
+}
+
+test "ascii_lexer_rejects_invalid_code_and_unexpected_eof" {
+    // Non-numeric code
+    let it1: AsciiPairIter = AsciiPairIter.new("ABC\nVAL\n")
+    let r1: Result<Option<CodePairView>, DxfError> = try it1.next()
+    assert r1 is .Err(e1) && e1.kind == .InvalidGroupCode
+
+    // Out-of-range group code
+    let it2: AsciiPairIter = AsciiPairIter.new("9999\nVAL\n")
+    let r2: Result<Option<CodePairView>, DxfError> = try it2.next()
+    assert r2 is .Err(e2) && e2.kind == .UnknownGroupCode { code: 9999i32 }
+
+    // Missing value line at EOF
+    let it3: AsciiPairIter = AsciiPairIter.new("  0\n")
+    let r3: Result<Option<CodePairView>, DxfError> = try it3.next()
+    assert r3 is .Err(e3) && e3.kind == .UnexpectedEof
+
+    // Code with no trailing newline at all
+    let it4: AsciiPairIter = AsciiPairIter.new("  0")
+    let r4: Result<Option<CodePairView>, DxfError> = try it4.next()
+    assert r4 is .Err(e4) && e4.kind == .UnexpectedEof
+}
+
+test "binary_lexer_rejects_truncated_sentinel_and_payloads" {
+    // Truncated 18-byte and 21-byte sentinel
+    let s18: [u8] = "AutoCAD Binary DXF"
+    assert detect_format(s18) == .Binary
+    let r18: Result<BinaryPairIter, DxfError> = try BinaryPairIter.new(s18)
+    assert r18 is .Err(e18) && e18.kind == .InvalidBinarySentinel
+
+    let s21: [u8] = "AutoCAD Binary DXF\r\n\x1A"
+    let r21: Result<BinaryPairIter, DxfError> = try BinaryPairIter.new(s21)
+    assert r21 is .Err(e21) && e21.kind == .InvalidBinarySentinel
+
+    // Corrupt last sentinel byte (0x01 instead of 0x00)
+    let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad.push_str("AutoCAD Binary DXF\r\n")
+    bad.push_byte(0x1Au8)
+    bad.push_byte(0x01u8)
+    let r_bad: Result<BinaryPairIter, DxfError> = try BinaryPairIter.new(bad.view_of())
+    assert r_bad is .Err(eb) && eb.kind == .InvalidBinarySentinel
+
+    // Truncated f64 payload after 2-byte code 10
+    let trunc_f: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 22u64 { trunc_f.push_byte(BINARY_DXF_SENTINEL[i]); i += 1u64 }
+    trunc_f.push_u16_le(0u16)
+    trunc_f.push_str("SECTION")
+    trunc_f.push_byte(0u8)
+    trunc_f.push_u16_le(10u16)
+    trunc_f.push_u32_le(0u32) // only 4 of 8 bytes!
+    let it_tf: BinaryPairIter = BinaryPairIter.new(trunc_f.view_of())?
+    let _ = it_tf.next()?
+    let r_tf: Result<Option<BinaryPairView>, DxfError> = try it_tf.next()
+    assert r_tf is .Err(etf) && etf.kind == .TruncatedBinaryValue
+
+    // Unterminated binary string
+    let trunc_s: std.bytes.Bytes = std.bytes.Bytes.new()
+    let k: u64 = 0u64
+    while k < 22u64 { trunc_s.push_byte(BINARY_DXF_SENTINEL[k]); k += 1u64 }
+    trunc_s.push_u16_le(0u16)
+    trunc_s.push_str("SECTION") // missing NUL!
+    let it_ts: BinaryPairIter = BinaryPairIter.new(trunc_s.view_of())?
+    let r_ts: Result<Option<BinaryPairView>, DxfError> = try it_ts.next()
+    assert r_ts is .Err(ets) && ets.kind == .TruncatedBinaryValue
+}
+
+test "acad_version_parsing_and_classification" {
+    assert AcadVersion.from_bytes("AC1009") == .Ac1009
+    assert AcadVersion.from_bytes("AC1012") == .Ac1012
+    assert AcadVersion.from_bytes("AC1014") == .Ac1014
+    assert AcadVersion.from_bytes("AC1015") == .Ac1015
+    assert AcadVersion.from_bytes("AC1018") == .Ac1018
+    assert AcadVersion.from_bytes("AC1021") == .Ac1021
+    assert AcadVersion.from_bytes("AC1024") == .Ac1024
+    assert AcadVersion.from_bytes("AC1027") == .Ac1027
+    assert AcadVersion.from_bytes("AC1032") == .Ac1032
+    assert AcadVersion.from_bytes("UNKNOWN") == .Ac1009
+    assert !AcadVersion.Ac1009.uses_two_byte_binary_codes()
+    assert AcadVersion.Ac1012.uses_two_byte_binary_codes()
+    assert AcadVersion.Ac1015.uses_two_byte_binary_codes()
+    assert AcadVersion.Ac1032.rank() == 9u8
+}
+
+test "color_index_helpers" {
+    assert ColorIndex.by_layer().is_by_layer()
+    assert ColorIndex.by_layer().index() == .None
+    assert ColorIndex.by_block().is_by_block()
+    assert ColorIndex.by_block().index() == .None
+    let red: ColorIndex = ColorIndex.from_index(1u8)
+    assert red.is_index()
+    assert red.index() == .Some(1u8)
+    let white: ColorIndex = ColorIndex.from_index(7u8)
+    assert white.index() == .Some(7u8)
+}
+
+test "entity_name_classifier_fast_paths" {
+    assert classify_entity_name("LINE") == .Line
+    assert classify_entity_name("3DLINE") == .Line
+    assert classify_entity_name("POINT") == .Point
+    assert classify_entity_name("CIRCLE") == .Circle
+    assert classify_entity_name("ARC") == .Arc
+    assert classify_entity_name("LWPOLYLINE") == .LwPolyline
+    assert classify_entity_name("POLYLINE") == .Polyline
+    assert classify_entity_name("3DFACE") == .Face3D
+    assert classify_entity_name("SOLID") == .Solid
+    assert classify_entity_name("TEXT") == .Text
+    assert classify_entity_name("MTEXT") == .MText
+    assert classify_entity_name("INSERT") == .Insert
+    assert classify_entity_name("ELLIPSE") == .Ellipse
+    assert classify_entity_name("SPLINE") == .Spline
+    assert classify_entity_name("RAY") == .Ray
+    assert classify_entity_name("XLINE") == .XLine
+    assert classify_entity_name("HATCH") == .Unknown
+    assert classify_entity_name("") == .Unknown
+}

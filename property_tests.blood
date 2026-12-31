@@ -1,0 +1,306 @@
+/// Zero-allocation (`@budget(max_heap_allocs: 0)`) proofs for `AsciiPairIter`, `BinaryPairIter`,
+/// `EntityStreamCursor`, and `scan_entities_summary`, plus `std.Tape` property round-trip tests
+/// and zero-trap fuzzing on arbitrary bytes.
+namespace dxf_cad
+
+const PROP_FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const PROP_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+
+@inline(always)
+@overflow(wrap)
+priv fn pmix(h: u64, v: u64) -> u64 {
+    (h ^ v) * PROP_FNV_PRIME
+}
+
+priv fn tape_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+/// Build a multi-entity drawing fixture for zero-allocation budget proofs.
+priv fn build_budget_fixture_drawing(ver: AcadVersion) -> Drawing {
+    let d: Drawing = Drawing.new()
+    d.header.acad_version = ver
+    d.header.extmin = Point3.new(-100.0, -50.0, 0.0)
+    d.header.extmax = Point3.new(200.0, 150.0, 10.0)
+    d.header.clayer = "WALLS"
+
+    let l1: Layer = Layer.new("WALLS")
+    l1.color = ColorIndex.from_index(1u8)
+    d.layers.push(move l1)
+    let l2: Layer = Layer.new("HVAC")
+    l2.color = ColorIndex.from_index(3u8)
+    d.layers.push(move l2)
+
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let x: f64 = i.to_f64() * 2.5
+        d.entities.push(Entity.on_layer("WALLS", .Line(LineEntity.new(Point3.new(x, 0.0, 0.0), Point3.new(x + 1.25, 10.0, 0.0)))))
+        d.entities.push(Entity.on_layer("HVAC", .Circle(CircleEntity.new(Point3.new(x, 5.0, 0.0), 1.5))))
+        let lp: LwPolylineEntity = LwPolylineEntity.new()
+        lp.flags = 1i32
+        lp.vertices.push(LwVertex.new(x, 0.0))
+        lp.vertices.push(LwVertex.with_bulge(x + 2.0, 0.0, 0.25))
+        lp.vertices.push(LwVertex.new(x + 2.0, 2.0))
+        d.entities.push(Entity.on_layer("WALLS", .LwPolyline(move lp)))
+        i += 1u64
+    }
+    d
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_ascii_lexer_fold(data: [u8]) -> u64 fails { DxfError } {
+    let it: AsciiPairIter = AsciiPairIter.new(data)
+    let h: u64 = PROP_FNV_OFFSET
+    let pairs: u64 = 0u64
+    while true {
+        let .Some(p) = it.next()? else { break }
+        h = pmix(h, p.code.to_u64())
+        if p.code >= 10i32 && p.code <= 59i32 {
+            h = pmix(h, std.f64.to_bits(p.as_f64()?))
+        } else if p.code >= 60i32 && p.code <= 79i32 {
+            h = pmix(h, p.as_i16()?.to_u64())
+        } else if p.code >= 90i32 && p.code <= 99i32 {
+            h = pmix(h, p.as_i32()?.to_u64())
+        } else {
+            h = pmix(h, p.raw_value.len())
+            if p.value_eq("EOF") {
+                h = pmix(h, 0xEEu64)
+            }
+        }
+        pairs += 1u64
+    }
+    pmix(h, pairs)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_binary_lexer_fold(data: [u8]) -> u64 fails { DxfError } {
+    let it: BinaryPairIter = BinaryPairIter.new(data)?
+    let h: u64 = PROP_FNV_OFFSET
+    let pairs: u64 = 0u64
+    while true {
+        let .Some(p) = it.next()? else { break }
+        h = pmix(h, p.code.to_u64())
+        match p.value {
+            .Double(v) => h = pmix(h, std.f64.to_bits(v)),
+            .Short(v) => h = pmix(h, v.to_u64()),
+            .Integer(v) => h = pmix(h, v.to_u64()),
+            .Long(v) => h = pmix(h, v.to_u64()),
+            .Boolean(b) => h = pmix(h, if b { 1u64 } else { 0u64 }),
+            .Str(s) => h = pmix(h, s.len()),
+            .Binary(b) => h = pmix(h, b.len()),
+        }
+        pairs += 1u64
+    }
+    pmix(h, pairs)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_stream_cursor_count(data: [u8]) -> u64 fails { DxfError } {
+    let cur: EntityStreamCursor = EntityStreamCursor.new(data)?
+    let total: u64 = 0u64
+    while true {
+        let .Some(eh) = cur.next()? else { break }
+        if eh.layer_raw.len() > 0u64 && eh.pair_count > 0u64 {
+            total += 1u64
+        }
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_summary(data: [u8]) -> EntitySummary fails { DxfError } {
+    scan_entities_summary(data)?
+}
+
+test "budget_zero_alloc_ascii_pair_iter" {
+    let d: Drawing = build_budget_fixture_drawing(.Ac1015)
+    let wire: Vec<u8> = write_dxf_ascii(d)?
+    let h: u64 = zero_alloc_ascii_lexer_fold(wire.view_of())?
+    assert h != PROP_FNV_OFFSET
+}
+
+test "budget_zero_alloc_binary_pair_iter_r2000_and_r12" {
+    let d15: Drawing = build_budget_fixture_drawing(.Ac1015)
+    let w15: Vec<u8> = write_dxf_binary(d15)?
+    let h15: u64 = zero_alloc_binary_lexer_fold(w15.view_of())?
+    assert h15 != PROP_FNV_OFFSET
+
+    let d09: Drawing = build_budget_fixture_drawing(.Ac1009)
+    let w09: Vec<u8> = write_dxf_binary(d09)?
+    let h09: u64 = zero_alloc_binary_lexer_fold(w09.view_of())?
+    assert h09 != PROP_FNV_OFFSET
+}
+
+test "budget_zero_alloc_entity_stream_cursor_ascii_and_binary" {
+    let d: Drawing = build_budget_fixture_drawing(.Ac1015)
+    let wa: Vec<u8> = write_dxf_ascii(d)?
+    let wb: Vec<u8> = write_dxf_binary(d)?
+    assert zero_alloc_stream_cursor_count(wa.view_of())? == 48u64
+    assert zero_alloc_stream_cursor_count(wb.view_of())? == 48u64
+}
+
+test "budget_zero_alloc_scan_entities_summary_ascii_and_binary" {
+    let d: Drawing = build_budget_fixture_drawing(.Ac1015)
+    let wa: Vec<u8> = write_dxf_ascii(d)?
+    let wb: Vec<u8> = write_dxf_binary(d)?
+    let sa: EntitySummary = zero_alloc_scan_summary(wa.view_of())?
+    let sb: EntitySummary = zero_alloc_scan_summary(wb.view_of())?
+    assert sa == sb
+    assert sa.total_entities == 48u64
+    assert sa.lines == 16u64
+    assert sa.circles == 16u64
+    assert sa.lwpolylines == 16u64
+    assert sa.total_vertices == 48u64
+    assert sa.layers_count == 2u64
+    assert sa.has_bounds
+}
+
+/// Generate a deterministic CAD drawing from a `std.Tape` using dyadic exact `f64` coords (`k * 0.125`).
+priv fn gen_tape_drawing(mut t: std.Tape, ver: AcadVersion) -> Drawing {
+    let d: Drawing = Drawing.new()
+    d.header.acad_version = ver
+    let l0: Layer = Layer.new("L0")
+    l0.color = ColorIndex.from_index(1u8 + t.pick(7u64).to_u8())
+    l0.is_on = t.pick(2u64) == 0u64
+    d.layers.push(move l0)
+
+    let n: u64 = 1u64 + t.pick(8u64)
+    let i: u64 = 0u64
+    while i < n {
+        let kind: u64 = t.pick(6u64)
+        let x1: f64 = (t.pick(2001u64).to_i64() - 1000i64).to_f64() * 0.125
+        let y1: f64 = (t.pick(2001u64).to_i64() - 1000i64).to_f64() * 0.125
+        let x2: f64 = (t.pick(2001u64).to_i64() - 1000i64).to_f64() * 0.125
+        let y2: f64 = (t.pick(2001u64).to_i64() - 1000i64).to_f64() * 0.125
+        if kind == 0u64 {
+            d.entities.push(Entity.on_layer("L0", .Line(LineEntity.new(Point3.new(x1, y1, 0.0), Point3.new(x2, y2, 0.5)))))
+        } else if kind == 1u64 {
+            let rad: f64 = (1u64 + t.pick(400u64)).to_f64() * 0.125
+            d.entities.push(Entity.on_layer("L0", .Circle(CircleEntity.new(Point3.new(x1, y1, 0.0), rad))))
+        } else if kind == 2u64 {
+            let rad: f64 = (1u64 + t.pick(400u64)).to_f64() * 0.125
+            let a0: f64 = t.pick(180u64).to_f64()
+            let a1: f64 = a0 + 15.0 + t.pick(160u64).to_f64()
+            d.entities.push(Entity.on_layer("L0", .Arc(ArcEntity.new(Point3.new(x1, y1, 0.0), rad, a0, a1))))
+        } else if kind == 3u64 {
+            let lp: LwPolylineEntity = LwPolylineEntity.new()
+            lp.flags = t.pick(2u64).to_i32()
+            let vc: u64 = 2u64 + t.pick(4u64)
+            let k: u64 = 0u64
+            while k < vc {
+                let vx: f64 = (t.pick(1001u64).to_i64() - 500i64).to_f64() * 0.25
+                let vy: f64 = (t.pick(1001u64).to_i64() - 500i64).to_f64() * 0.25
+                let bg: f64 = (t.pick(9u64).to_i64() - 4i64).to_f64() * 0.125
+                lp.vertices.push(LwVertex.with_bulge(vx, vy, bg))
+                k += 1u64
+            }
+            d.entities.push(Entity.on_layer("L0", .LwPolyline(move lp)))
+        } else if kind == 4u64 {
+            d.entities.push(Entity.on_layer("L0", .Face3D(Face3DEntity.new(
+                Point3.new(x1, y1, 0.0),
+                Point3.new(x2, y1, 0.25),
+                Point3.new(x2, y2, 0.5),
+                Point3.new(x1, y2, 0.25),
+            ))))
+        } else {
+            d.entities.push(Entity.on_layer("L0", .Point(PointEntity.new(Point3.new(x1, y1, -0.5)))))
+        }
+        i += 1u64
+    }
+    d
+}
+
+test "property_tape_round_trip_ascii" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ver: AcadVersion = if t.pick(2u64) == 0u64 { .Ac1015 } else { .Ac1027 }
+    let orig: Drawing = gen_tape_drawing(mut t, ver)
+    let wire: Vec<u8> = write_dxf_ascii(orig)?
+    let parsed: Drawing = parse_dxf(wire.view_of())?
+    assert parsed == orig
+}
+
+test "property_tape_round_trip_binary_r12_and_r2000" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ver: AcadVersion = if t.pick(2u64) == 0u64 { .Ac1009 } else { .Ac1015 }
+    let orig: Drawing = gen_tape_drawing(mut t, ver)
+    let wire: Vec<u8> = write_dxf_binary(orig)?
+    let parsed: Drawing = parse_dxf(wire.view_of())?
+    assert parsed == orig
+}
+
+test "property_tape_fast_f64_matches_stdlib" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let k: i64 = t.pick(20_001u64).to_i64() - 10_000i64
+    let expected: f64 = k.to_f64() * 0.03125
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, expected)
+    let raw: [u8] = s
+
+    let p: f64 = parse_ascii_f64(raw, 1u64, 0u64)?
+    let ref_v: f64 = std.num.parse_f64_bytes(raw) catch {
+        std.Malformed { .. } => expected,
+    }
+    assert std.f64.to_bits(p) == std.f64.to_bits(ref_v)
+}
+
+test "fuzz_tape_arbitrary_bytes_zero_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mode: u64 = t.pick(4u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if mode == 1u64 {
+        buf.push_str("  0\nSECTION\n  2\nENTITIES\n")
+    } else if mode == 2u64 {
+        let j: u64 = 0u64
+        while j < 22u64 { buf.push_byte(BINARY_DXF_SENTINEL[j]); j += 1u64 }
+    } else if mode == 3u64 {
+        buf.push_str("  0\nSECTION\n  2\nTABLES\n  0\nTABLE\n  2\nLAYER\n")
+    }
+    let tail_n: u64 = t.pick(128u64)
+    let i: u64 = 0u64
+    while i < tail_n {
+        if mode == 1u64 || mode == 3u64 {
+            let alpha: [u8; 24] = [
+                '0', '1', '2', '8', '9', '\n', '\r', ' ', 'L', 'I', 'N', 'E',
+                'S', 'C', 'T', 'O', 'A', 'R', 'P', '.', '-', 'E', 'D', 'F',
+            ]
+            buf.push_byte(alpha[t.pick(24u64)])
+        } else {
+            buf.push_byte(tape_u8(mut t))
+        }
+        i += 1u64
+    }
+    let raw: [u8] = buf.view_of()
+
+    let r1: Result<Drawing, DxfError> = try parse_dxf(raw)
+    assert (r1 is .Ok(_) || r1 is .Err(_))
+
+    let r2: Result<EntitySummary, DxfError> = try scan_entities_summary(raw)
+    assert (r2 is .Ok(_) || r2 is .Err(_))
+
+    let ait: AsciiPairIter = AsciiPairIter.new(raw)
+    let steps: u64 = 0u64
+    while steps < 32u64 {
+        let pr: Result<Option<CodePairView>, DxfError> = try ait.next()
+        match pr {
+            .Ok(.Some(_)) => steps += 1u64,
+            .Ok(.None) | .Err(_) => break,
+        }
+    }
+    assert ait.pos() <= raw.len()
+
+    let rb: Result<BinaryPairIter, DxfError> = try BinaryPairIter.new(raw)
+    if rb is .Ok(bit) {
+        let bcur: BinaryPairIter = bit
+        let bsteps: u64 = 0u64
+        while bsteps < 32u64 {
+            let bpr: Result<Option<BinaryPairView>, DxfError> = try bcur.next()
+            match bpr {
+                .Ok(.Some(_)) => bsteps += 1u64,
+                .Ok(.None) | .Err(_) => break,
+            }
+        }
+        assert bcur.pos() <= raw.len()
+    }
+}

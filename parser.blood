@@ -1,0 +1,1585 @@
+/// AutoCAD DXF (ASCII and Binary) parser (`parse_dxf`, `parse_dxf_ascii`,
+/// `parse_dxf_binary`) and zero-allocation streaming entity scanner (`EntityStreamCursor`,
+/// `EntityHeaderView`, `EntitySummary`, `scan_entities_summary`).
+namespace dxf_cad
+
+const MAX_ENTITY_PREALLOC: u64 = 65_536u64
+const MAX_VERTS_PREALLOC: u64 = 4_096u64
+
+// ---------------------------------------------------------------------------
+// Unified Zero-Alloc Pair Stream (ASCII + Binary)
+// ---------------------------------------------------------------------------
+
+priv struct AnyPair {
+    pub code: i32
+    pub is_binary: bool
+    pub ascii_val: [u8]
+    pub bin_val: BinaryPairValue
+    pub line: u64
+    pub offset: u64
+    pub val_offset: u64
+}
+
+priv struct PairStream {
+    priv is_binary: bool
+    priv ascii: AsciiPairIter
+    priv binary: BinaryPairIter
+}
+
+@inline
+priv fn PairStream.from_ascii(data: [u8]) -> PairStream {
+    let dummy_bin: BinaryPairIter = BinaryPairIter {
+        data,
+        pos: 0u64,
+        prev_pos: 0u64,
+        size_detected: true,
+        two_byte_codes: false,
+    }
+    PairStream {
+        is_binary: false,
+        ascii: AsciiPairIter.new(data),
+        binary: dummy_bin,
+    }
+}
+
+@inline
+priv fn PairStream.from_binary(data: [u8]) -> PairStream fails { DxfError } {
+    let bin: BinaryPairIter = BinaryPairIter.new(data)?
+    PairStream {
+        is_binary: true,
+        ascii: AsciiPairIter.new(data[0u64..0u64]),
+        binary: bin,
+    }
+}
+
+@inline
+priv fn PairStream.auto(data: [u8]) -> PairStream fails { DxfError } {
+    match detect_format(data) {
+        .Ascii => PairStream.from_ascii(data),
+        .Binary => PairStream.from_binary(data)?,
+    }
+}
+
+@inline
+priv fn PairStream.next(mut s: PairStream) -> Option<AnyPair> fails { DxfError } {
+    if !s.is_binary {
+        let .Some(p) = s.ascii.next()? else { return .None }
+        return .Some(AnyPair {
+            code: p.code,
+            is_binary: false,
+            ascii_val: p.raw_value,
+            bin_val: .Str(p.raw_value),
+            line: p.line,
+            offset: p.offset,
+            val_offset: p.val_offset,
+        })
+    }
+    let .Some(bp) = s.binary.next()? else { return .None }
+    .Some(AnyPair {
+        code: bp.code,
+        is_binary: true,
+        ascii_val: s.ascii.data,
+        bin_val: bp.value,
+        line: 0u64,
+        offset: bp.offset,
+        val_offset: bp.val_offset,
+    })
+}
+
+@inline(always)
+priv fn PairStream.rewind(mut s: PairStream) {
+    if !s.is_binary {
+        s.ascii.rewind()
+    } else {
+        s.binary.rewind()
+    }
+}
+
+@inline(always)
+priv fn PairStream.pos(s: PairStream) -> u64 {
+    if !s.is_binary { s.ascii.pos() } else { s.binary.pos() }
+}
+
+@inline(always)
+priv fn PairStream.line(s: PairStream) -> u64 {
+    if !s.is_binary { s.ascii.line() } else { 0u64 }
+}
+
+@inline(always)
+priv fn pair_bytes(p: AnyPair) -> [u8] fails { DxfError } {
+    if !p.is_binary {
+        return p.ascii_val
+    }
+    match p.bin_val {
+        .Str(b) => b,
+        _ => fail DxfError.at(p.line, p.offset, .UnexpectedCodePair { code: p.code }),
+    }
+}
+
+@inline(always)
+priv fn pair_eq(p: AnyPair, lit: str) -> bool fails { DxfError } {
+    std.bytes.eq(pair_bytes(p)?, lit)
+}
+
+@inline(always)
+priv fn pair_str(p: AnyPair) -> str fails { DxfError } {
+    decode_dxf_str(pair_bytes(p)?)
+}
+
+@inline(always)
+priv fn pair_f64(p: AnyPair) -> f64 fails { DxfError } {
+    if !p.is_binary {
+        return parse_ascii_f64(p.ascii_val, p.line, p.offset)?
+    }
+    match p.bin_val {
+        .Double(v) => v,
+        _ => fail DxfError.at(p.line, p.offset, .InvalidFloat),
+    }
+}
+
+@inline(always)
+priv fn pair_i16(p: AnyPair) -> i16 fails { DxfError } {
+    if !p.is_binary {
+        return parse_ascii_i16(p.ascii_val, p.line, p.offset)?
+    }
+    match p.bin_val {
+        .Short(v) => v,
+        .Boolean(b) => if b { 1i16 } else { 0i16 },
+        _ => fail DxfError.at(p.line, p.offset, .InvalidInteger),
+    }
+}
+
+@inline(always)
+priv fn pair_i32(p: AnyPair) -> i32 fails { DxfError } {
+    if !p.is_binary {
+        return parse_ascii_i32(p.ascii_val, p.line, p.offset)?
+    }
+    match p.bin_val {
+        .Integer(v) => v,
+        .Short(v) => v.to_i32(),
+        _ => fail DxfError.at(p.line, p.offset, .InvalidInteger),
+    }
+}
+
+@inline(always)
+priv fn pair_bool(p: AnyPair) -> bool fails { DxfError } {
+    if !p.is_binary {
+        return parse_ascii_i16(p.ascii_val, p.line, p.offset)? != 0i16
+    }
+    match p.bin_val {
+        .Boolean(b) => b,
+        .Short(v) => v != 0i16,
+        _ => fail DxfError.at(p.line, p.offset, .InvalidInteger),
+    }
+}
+
+/// Fast length+first-byte entity name classifier (0 heap allocations).
+@inline
+pub fn classify_entity_name(raw: [u8]) -> EntityKindTag {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return .Unknown
+    }
+    let c0: u8 = raw[0u64]
+    if n == 4u64 {
+        if c0 == 'L' && std.bytes.eq(raw, "LINE") { return .Line }
+        if c0 == 'T' && std.bytes.eq(raw, "TEXT") { return .Text }
+    } else if n == 3u64 {
+        if c0 == 'A' && std.bytes.eq(raw, "ARC") { return .Arc }
+        if c0 == 'R' && std.bytes.eq(raw, "RAY") { return .Ray }
+    } else if n == 6u64 {
+        if c0 == 'C' && std.bytes.eq(raw, "CIRCLE") { return .Circle }
+        if c0 == '3' && std.bytes.eq(raw, "3DFACE") { return .Face3D }
+        if c0 == 'I' && std.bytes.eq(raw, "INSERT") { return .Insert }
+        if c0 == 'S' && std.bytes.eq(raw, "SPLINE") { return .Spline }
+        if c0 == '3' && std.bytes.eq(raw, "3DLINE") { return .Line }
+    } else if n == 5u64 {
+        if c0 == 'P' && std.bytes.eq(raw, "POINT") { return .Point }
+        if c0 == 'S' && std.bytes.eq(raw, "SOLID") { return .Solid }
+        if c0 == 'M' && std.bytes.eq(raw, "MTEXT") { return .MText }
+        if c0 == 'X' && std.bytes.eq(raw, "XLINE") { return .XLine }
+    } else if n == 10u64 {
+        if c0 == 'L' && std.bytes.eq(raw, "LWPOLYLINE") { return .LwPolyline }
+    } else if n == 8u64 {
+        if c0 == 'P' && std.bytes.eq(raw, "POLYLINE") { return .Polyline }
+    } else if n == 7u64 {
+        if c0 == 'E' && std.bytes.eq(raw, "ELLIPSE") { return .Ellipse }
+    }
+    .Unknown
+}
+
+// ---------------------------------------------------------------------------
+// Section Parsers (HEADER, TABLES, BLOCKS, ENTITIES)
+// ---------------------------------------------------------------------------
+
+priv fn swallow_section(mut s: PairStream) fails { DxfError } {
+    while true {
+        let .Some(p) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+        }
+        if p.code == 0i32 && pair_eq(p, "ENDSEC")? {
+            s.rewind()
+            return
+        }
+    }
+}
+
+priv fn parse_header_section(mut s: PairStream, mut hdr: HeaderVars) fails { DxfError } {
+    // Active variable ID:
+    // 0=other/none, 1=ACADVER, 2=INSBASE, 3=EXTMIN, 4=EXTMAX,
+    // 5=LIMMIN, 6=LIMMAX, 7=MEASUREMENT, 8=INSUNITS, 9=CLAYER
+    let var_id: u8 = 0u8
+    while true {
+        let .Some(p) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+        }
+        if p.code == 0i32 {
+            s.rewind()
+            return
+        }
+        if p.code == 9i32 {
+            let vraw: [u8] = pair_bytes(p)?
+            if std.bytes.eq(vraw, r"$ACADVER") {
+                var_id = 1u8
+            } else if std.bytes.eq(vraw, r"$INSBASE") {
+                var_id = 2u8
+            } else if std.bytes.eq(vraw, r"$EXTMIN") {
+                var_id = 3u8
+            } else if std.bytes.eq(vraw, r"$EXTMAX") {
+                var_id = 4u8
+            } else if std.bytes.eq(vraw, r"$LIMMIN") {
+                var_id = 5u8
+            } else if std.bytes.eq(vraw, r"$LIMMAX") {
+                var_id = 6u8
+            } else if std.bytes.eq(vraw, r"$MEASUREMENT") {
+                var_id = 7u8
+            } else if std.bytes.eq(vraw, r"$INSUNITS") {
+                var_id = 8u8
+            } else if std.bytes.eq(vraw, r"$CLAYER") {
+                var_id = 9u8
+            } else {
+                var_id = 0u8
+            }
+        } else if var_id == 1u8 {
+            if p.code == 1i32 {
+                hdr.acad_version = AcadVersion.from_bytes(pair_bytes(p)?)
+            }
+        } else if var_id == 2u8 {
+            if p.code == 10i32 { hdr.insbase.x = pair_f64(p)? }
+            else if p.code == 20i32 { hdr.insbase.y = pair_f64(p)? }
+            else if p.code == 30i32 { hdr.insbase.z = pair_f64(p)? }
+        } else if var_id == 3u8 {
+            if p.code == 10i32 { hdr.extmin.x = pair_f64(p)? }
+            else if p.code == 20i32 { hdr.extmin.y = pair_f64(p)? }
+            else if p.code == 30i32 { hdr.extmin.z = pair_f64(p)? }
+        } else if var_id == 4u8 {
+            if p.code == 10i32 { hdr.extmax.x = pair_f64(p)? }
+            else if p.code == 20i32 { hdr.extmax.y = pair_f64(p)? }
+            else if p.code == 30i32 { hdr.extmax.z = pair_f64(p)? }
+        } else if var_id == 5u8 {
+            if p.code == 10i32 { hdr.limmin.x = pair_f64(p)? }
+            else if p.code == 20i32 { hdr.limmin.y = pair_f64(p)? }
+            else if p.code == 30i32 { hdr.limmin.z = pair_f64(p)? }
+        } else if var_id == 6u8 {
+            if p.code == 10i32 { hdr.limmax.x = pair_f64(p)? }
+            else if p.code == 20i32 { hdr.limmax.y = pair_f64(p)? }
+            else if p.code == 30i32 { hdr.limmax.z = pair_f64(p)? }
+        } else if var_id == 7u8 {
+            if p.code == 70i32 { hdr.measurement = pair_i16(p)? }
+        } else if var_id == 8u8 {
+            if p.code == 70i32 { hdr.insunits = pair_i16(p)? }
+        } else if var_id == 9u8 {
+            if p.code == 8i32 { hdr.clayer = pair_str(p)? }
+        }
+    }
+}
+
+priv fn skip_non_zero_pairs(mut s: PairStream) fails { DxfError } {
+    while true {
+        let .Some(p) = s.next()? else {
+            return
+        }
+        if p.code == 0i32 {
+            s.rewind()
+            return
+        }
+    }
+}
+
+priv fn parse_layer_table(mut s: PairStream, mut out: Vec<Layer>) fails { DxfError } {
+    skip_non_zero_pairs(mut s)?
+    while true {
+        let .Some(p0) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndTab)
+        }
+        if p0.code != 0i32 {
+            fail DxfError.at(p0.line, p0.offset, .UnexpectedCodePair { code: p0.code })
+        }
+        if !pair_eq(p0, "LAYER")? {
+            s.rewind()
+            return
+        }
+        let layer: Layer = Layer.new("")
+        while true {
+            let .Some(p) = s.next()? else {
+                fail DxfError.at(s.line(), s.pos(), .ExpectedEndTab)
+            }
+            if p.code == 0i32 {
+                s.rewind()
+                break
+            }
+            if p.code == 2i32 {
+                layer.name = pair_str(p)?
+            } else if p.code == 6i32 {
+                layer.line_type = pair_str(p)?
+            } else if p.code == 62i32 {
+                let raw_c: i16 = pair_i16(p)?
+                if raw_c < 0i16 {
+                    layer.is_on = false
+                    let abs_c: i16 = if raw_c == std.i16.MIN { 7i16 } else { 0i16 - raw_c }
+                    layer.color = ColorIndex.from_raw(abs_c)
+                } else {
+                    layer.is_on = true
+                    layer.color = ColorIndex.from_raw(raw_c)
+                }
+            } else if p.code == 70i32 {
+                layer.flags = pair_i16(p)?
+            } else if p.code == 370i32 {
+                layer.line_weight = pair_i16(p)?
+            }
+        }
+        out.push(move layer)
+    }
+}
+
+priv fn parse_ltype_table(mut s: PairStream, mut out: Vec<LineType>) fails { DxfError } {
+    skip_non_zero_pairs(mut s)?
+    while true {
+        let .Some(p0) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndTab)
+        }
+        if p0.code != 0i32 {
+            fail DxfError.at(p0.line, p0.offset, .UnexpectedCodePair { code: p0.code })
+        }
+        if !pair_eq(p0, "LTYPE")? {
+            s.rewind()
+            return
+        }
+        let lt: LineType = LineType.new("")
+        while true {
+            let .Some(p) = s.next()? else {
+                fail DxfError.at(s.line(), s.pos(), .ExpectedEndTab)
+            }
+            if p.code == 0i32 {
+                s.rewind()
+                break
+            }
+            if p.code == 2i32 { lt.name = pair_str(p)? }
+            else if p.code == 3i32 { lt.description = pair_str(p)? }
+            else if p.code == 70i32 { lt.flags = pair_i16(p)? }
+            else if p.code == 40i32 { lt.pattern_length = pair_f64(p)? }
+            else if p.code == 49i32 { lt.dashes.push(pair_f64(p)?) }
+        }
+        out.push(move lt)
+    }
+}
+
+priv fn parse_style_table(mut s: PairStream, mut out: Vec<TextStyle>) fails { DxfError } {
+    skip_non_zero_pairs(mut s)?
+    while true {
+        let .Some(p0) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndTab)
+        }
+        if p0.code != 0i32 {
+            fail DxfError.at(p0.line, p0.offset, .UnexpectedCodePair { code: p0.code })
+        }
+        if !pair_eq(p0, "STYLE")? {
+            s.rewind()
+            return
+        }
+        let st: TextStyle = TextStyle.new("")
+        while true {
+            let .Some(p) = s.next()? else {
+                fail DxfError.at(s.line(), s.pos(), .ExpectedEndTab)
+            }
+            if p.code == 0i32 {
+                s.rewind()
+                break
+            }
+            if p.code == 2i32 { st.name = pair_str(p)? }
+            else if p.code == 70i32 { st.flags = pair_i16(p)? }
+            else if p.code == 40i32 { st.text_height = pair_f64(p)? }
+            else if p.code == 41i32 { st.width_factor = pair_f64(p)? }
+            else if p.code == 50i32 { st.oblique_angle = pair_f64(p)? }
+            else if p.code == 3i32 { st.primary_font = pair_str(p)? }
+            else if p.code == 4i32 { st.big_font = pair_str(p)? }
+        }
+        out.push(move st)
+    }
+}
+
+priv fn parse_view_table(mut s: PairStream, mut out: Vec<ViewEntry>) fails { DxfError } {
+    skip_non_zero_pairs(mut s)?
+    while true {
+        let .Some(p0) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndTab)
+        }
+        if p0.code != 0i32 {
+            fail DxfError.at(p0.line, p0.offset, .UnexpectedCodePair { code: p0.code })
+        }
+        if !pair_eq(p0, "VIEW")? {
+            s.rewind()
+            return
+        }
+        let vw: ViewEntry = ViewEntry.new("")
+        while true {
+            let .Some(p) = s.next()? else {
+                fail DxfError.at(s.line(), s.pos(), .ExpectedEndTab)
+            }
+            if p.code == 0i32 {
+                s.rewind()
+                break
+            }
+            if p.code == 2i32 { vw.name = pair_str(p)? }
+            else if p.code == 70i32 { vw.flags = pair_i16(p)? }
+            else if p.code == 40i32 { vw.height = pair_f64(p)? }
+            else if p.code == 41i32 { vw.width = pair_f64(p)? }
+            else if p.code == 10i32 { vw.center.x = pair_f64(p)? }
+            else if p.code == 20i32 { vw.center.y = pair_f64(p)? }
+            else if p.code == 11i32 { vw.direction.x = pair_f64(p)? }
+            else if p.code == 21i32 { vw.direction.y = pair_f64(p)? }
+            else if p.code == 31i32 { vw.direction.z = pair_f64(p)? }
+            else if p.code == 12i32 { vw.target.x = pair_f64(p)? }
+            else if p.code == 22i32 { vw.target.y = pair_f64(p)? }
+            else if p.code == 32i32 { vw.target.z = pair_f64(p)? }
+            else if p.code == 42i32 { vw.lens_length = pair_f64(p)? }
+            else if p.code == 50i32 { vw.twist_angle = pair_f64(p)? }
+        }
+        out.push(move vw)
+    }
+}
+
+priv fn swallow_table(mut s: PairStream) fails { DxfError } {
+    while true {
+        let .Some(p) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndTab)
+        }
+        if p.code == 0i32 && pair_eq(p, "ENDTAB")? {
+            s.rewind()
+            return
+        }
+    }
+}
+
+priv fn parse_tables_section(mut s: PairStream, mut d: Drawing) fails { DxfError } {
+    while true {
+        let .Some(p) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+        }
+        if p.code == 0i32 && pair_eq(p, "ENDSEC")? {
+            s.rewind()
+            return
+        }
+        if p.code != 0i32 || !pair_eq(p, "TABLE")? {
+            fail DxfError.at(p.line, p.offset, .UnexpectedCodePair { code: p.code })
+        }
+        let .Some(tn) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedTableName)
+        }
+        if tn.code != 2i32 {
+            fail DxfError.at(tn.line, tn.offset, .ExpectedTableName)
+        }
+        let traw: [u8] = pair_bytes(tn)?
+        if std.bytes.eq(traw, "LAYER") {
+            parse_layer_table(mut s, mut d.layers)?
+        } else if std.bytes.eq(traw, "LTYPE") {
+            parse_ltype_table(mut s, mut d.line_types)?
+        } else if std.bytes.eq(traw, "STYLE") {
+            parse_style_table(mut s, mut d.styles)?
+        } else if std.bytes.eq(traw, "VIEW") {
+            parse_view_table(mut s, mut d.views)?
+        } else {
+            swallow_table(mut s)?
+        }
+        let .Some(end_tab) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndTab)
+        }
+        if end_tab.code != 0i32 || !pair_eq(end_tab, "ENDTAB")? {
+            fail DxfError.at(end_tab.line, end_tab.offset, .ExpectedEndTab)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entity Parsers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn apply_common_pair(mut c: EntityCommon, p: AnyPair) fails { DxfError } {
+    if p.code == 8i32 {
+        c.layer = pair_str(p)?
+    } else if p.code == 5i32 {
+        c.handle = pair_str(p)?
+    } else if p.code == 62i32 {
+        c.color = ColorIndex.from_raw(pair_i16(p)?)
+    } else if p.code == 6i32 {
+        c.line_type = pair_str(p)?
+    } else if p.code == 370i32 {
+        c.line_weight = pair_i16(p)?
+    } else if p.code == 67i32 {
+        c.is_in_paper_space = pair_i16(p)? != 0i16
+    } else if p.code == 38i32 {
+        c.elevation = pair_f64(p)?
+    }
+}
+
+priv fn parse_line(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let ln: LineEntity = LineEntity.new(Point3.origin(), Point3.origin())
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { ln.p1.x = pair_f64(p)? }
+        else if code == 20i32 { ln.p1.y = pair_f64(p)? }
+        else if code == 30i32 { ln.p1.z = pair_f64(p)? }
+        else if code == 11i32 { ln.p2.x = pair_f64(p)? }
+        else if code == 21i32 { ln.p2.y = pair_f64(p)? }
+        else if code == 31i32 { ln.p2.z = pair_f64(p)? }
+        else if code == 39i32 { ln.thickness = pair_f64(p)? }
+        else if code == 210i32 { ln.extrusion.x = pair_f64(p)? }
+        else if code == 220i32 { ln.extrusion.y = pair_f64(p)? }
+        else if code == 230i32 { ln.extrusion.z = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+    Entity { common: move common, specific: .Line(move ln) }
+}
+
+priv fn parse_point(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let pt: PointEntity = PointEntity.new(Point3.origin())
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { pt.location.x = pair_f64(p)? }
+        else if code == 20i32 { pt.location.y = pair_f64(p)? }
+        else if code == 30i32 { pt.location.z = pair_f64(p)? }
+        else if code == 39i32 { pt.thickness = pair_f64(p)? }
+        else if code == 50i32 { pt.angle = pair_f64(p)? }
+        else if code == 210i32 { pt.extrusion.x = pair_f64(p)? }
+        else if code == 220i32 { pt.extrusion.y = pair_f64(p)? }
+        else if code == 230i32 { pt.extrusion.z = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+    Entity { common: move common, specific: .Point(pt) }
+}
+
+priv fn parse_circle(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let c: CircleEntity = CircleEntity.new(Point3.origin(), 0.0)
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { c.center.x = pair_f64(p)? }
+        else if code == 20i32 { c.center.y = pair_f64(p)? }
+        else if code == 30i32 { c.center.z = pair_f64(p)? }
+        else if code == 40i32 { c.radius = pair_f64(p)? }
+        else if code == 39i32 { c.thickness = pair_f64(p)? }
+        else if code == 210i32 { c.normal.x = pair_f64(p)? }
+        else if code == 220i32 { c.normal.y = pair_f64(p)? }
+        else if code == 230i32 { c.normal.z = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+    Entity { common: move common, specific: .Circle(c) }
+}
+
+priv fn parse_arc(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let a: ArcEntity = ArcEntity.new(Point3.origin(), 0.0, 0.0, 360.0)
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { a.center.x = pair_f64(p)? }
+        else if code == 20i32 { a.center.y = pair_f64(p)? }
+        else if code == 30i32 { a.center.z = pair_f64(p)? }
+        else if code == 40i32 { a.radius = pair_f64(p)? }
+        else if code == 50i32 { a.start_angle = pair_f64(p)? }
+        else if code == 51i32 { a.end_angle = pair_f64(p)? }
+        else if code == 39i32 { a.thickness = pair_f64(p)? }
+        else if code == 210i32 { a.normal.x = pair_f64(p)? }
+        else if code == 220i32 { a.normal.y = pair_f64(p)? }
+        else if code == 230i32 { a.normal.z = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+    Entity { common: move common, specific: .Arc(move a) }
+}
+
+priv fn parse_lwpolyline(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let lp: LwPolylineEntity = LwPolylineEntity.new()
+    let cur_v: LwVertex = LwVertex.new(0.0, 0.0)
+    let has_v: bool = false
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 {
+            if has_v {
+                lp.vertices.push(cur_v)
+            }
+            cur_v = LwVertex.new(pair_f64(p)?, 0.0)
+            has_v = true
+        } else if code == 20i32 {
+            if has_v { cur_v.y = pair_f64(p)? }
+        } else if code == 40i32 {
+            if has_v { cur_v.start_width = pair_f64(p)? }
+        } else if code == 41i32 {
+            if has_v { cur_v.end_width = pair_f64(p)? }
+        } else if code == 42i32 {
+            if has_v { cur_v.bulge = pair_f64(p)? }
+        } else if code == 90i32 {
+            let cnt: i32 = pair_i32(p)?
+            if cnt > 0i32 && lp.vertices.is_empty() && !has_v {
+                let cap: u64 = std.num.min(cnt.to_u64(), MAX_VERTS_PREALLOC)
+                lp.vertices = Vec.with_capacity<LwVertex>(cap)
+            }
+        } else if code == 70i32 {
+            lp.flags = pair_i16(p)?.to_i32()
+        } else if code == 43i32 {
+            lp.constant_width = pair_f64(p)?
+        } else if code == 39i32 {
+            lp.thickness = pair_f64(p)?
+        } else if code == 210i32 {
+            lp.extrusion.x = pair_f64(p)?
+        } else if code == 220i32 {
+            lp.extrusion.y = pair_f64(p)?
+        } else if code == 230i32 {
+            lp.extrusion.z = pair_f64(p)?
+        } else {
+            apply_common_pair(mut common, p)?
+        }
+    }
+    if has_v {
+        lp.vertices.push(cur_v)
+    }
+    Entity { common: move common, specific: .LwPolyline(move lp) }
+}
+
+priv fn parse_polyline(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let pl: PolylineEntity = PolylineEntity.new()
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { pl.location.x = pair_f64(p)? }
+        else if code == 20i32 { pl.location.y = pair_f64(p)? }
+        else if code == 30i32 { pl.location.z = pair_f64(p)? }
+        else if code == 70i32 { pl.flags = pair_i16(p)?.to_i32() }
+        else if code == 39i32 { pl.thickness = pair_f64(p)? }
+        else if code == 40i32 { pl.default_start_width = pair_f64(p)? }
+        else if code == 41i32 { pl.default_end_width = pair_f64(p)? }
+        else if code == 210i32 { pl.normal.x = pair_f64(p)? }
+        else if code == 220i32 { pl.normal.y = pair_f64(p)? }
+        else if code == 230i32 { pl.normal.z = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+
+    // Consume following VERTEX entities until SEQEND (or another entity/ENDSEC)
+    while true {
+        let .Some(p0) = s.next()? else { break }
+        if p0.code != 0i32 {
+            s.rewind()
+            break
+        }
+        if pair_eq(p0, "VERTEX")? {
+            let v: PolyVertex = PolyVertex.new(Point3.origin())
+            while true {
+                let .Some(vp) = s.next()? else { break }
+                if vp.code == 0i32 { s.rewind(); break }
+                let vc: i32 = vp.code
+                if vc == 10i32 { v.location.x = pair_f64(vp)? }
+                else if vc == 20i32 { v.location.y = pair_f64(vp)? }
+                else if vc == 30i32 { v.location.z = pair_f64(vp)? }
+                else if vc == 40i32 { v.start_width = pair_f64(vp)? }
+                else if vc == 41i32 { v.end_width = pair_f64(vp)? }
+                else if vc == 42i32 { v.bulge = pair_f64(vp)? }
+                else if vc == 70i32 { v.flags = pair_i16(vp)?.to_i32() }
+            }
+            pl.vertices.push(v)
+        } else if pair_eq(p0, "SEQEND")? {
+            skip_non_zero_pairs(mut s)?
+            break
+        } else {
+            s.rewind()
+            break
+        }
+    }
+    Entity { common: move common, specific: .Polyline(move pl) }
+}
+
+priv fn parse_face3d(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let f: Face3DEntity = Face3DEntity.new(Point3.origin(), Point3.origin(), Point3.origin(), Point3.origin())
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { f.p1.x = pair_f64(p)? }
+        else if code == 20i32 { f.p1.y = pair_f64(p)? }
+        else if code == 30i32 { f.p1.z = pair_f64(p)? }
+        else if code == 11i32 { f.p2.x = pair_f64(p)? }
+        else if code == 21i32 { f.p2.y = pair_f64(p)? }
+        else if code == 31i32 { f.p2.z = pair_f64(p)? }
+        else if code == 12i32 { f.p3.x = pair_f64(p)? }
+        else if code == 22i32 { f.p3.y = pair_f64(p)? }
+        else if code == 32i32 { f.p3.z = pair_f64(p)? }
+        else if code == 13i32 { f.p4.x = pair_f64(p)? }
+        else if code == 23i32 { f.p4.y = pair_f64(p)? }
+        else if code == 33i32 { f.p4.z = pair_f64(p)? }
+        else if code == 70i32 { f.edge_flags = pair_i16(p)?.to_i32() }
+        else { apply_common_pair(mut common, p)? }
+    }
+    Entity { common: move common, specific: .Face3D(move f) }
+}
+
+priv fn parse_solid(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let so: SolidEntity = SolidEntity.new(Point3.origin(), Point3.origin(), Point3.origin(), Point3.origin())
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { so.p1.x = pair_f64(p)? }
+        else if code == 20i32 { so.p1.y = pair_f64(p)? }
+        else if code == 30i32 { so.p1.z = pair_f64(p)? }
+        else if code == 11i32 { so.p2.x = pair_f64(p)? }
+        else if code == 21i32 { so.p2.y = pair_f64(p)? }
+        else if code == 31i32 { so.p2.z = pair_f64(p)? }
+        else if code == 12i32 { so.p3.x = pair_f64(p)? }
+        else if code == 22i32 { so.p3.y = pair_f64(p)? }
+        else if code == 32i32 { so.p3.z = pair_f64(p)? }
+        else if code == 13i32 { so.p4.x = pair_f64(p)? }
+        else if code == 23i32 { so.p4.y = pair_f64(p)? }
+        else if code == 33i32 { so.p4.z = pair_f64(p)? }
+        else if code == 39i32 { so.thickness = pair_f64(p)? }
+        else if code == 210i32 { so.extrusion.x = pair_f64(p)? }
+        else if code == 220i32 { so.extrusion.y = pair_f64(p)? }
+        else if code == 230i32 { so.extrusion.z = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+    Entity { common: move common, specific: .Solid(move so) }
+}
+
+priv fn parse_text(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let t: TextEntity = TextEntity.new(Point3.origin(), 1.0, "")
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { t.location.x = pair_f64(p)? }
+        else if code == 20i32 { t.location.y = pair_f64(p)? }
+        else if code == 30i32 { t.location.z = pair_f64(p)? }
+        else if code == 11i32 { t.second_alignment.x = pair_f64(p)? }
+        else if code == 21i32 { t.second_alignment.y = pair_f64(p)? }
+        else if code == 31i32 { t.second_alignment.z = pair_f64(p)? }
+        else if code == 40i32 { t.height = pair_f64(p)? }
+        else if code == 1i32 { t.value = pair_str(p)? }
+        else if code == 50i32 { t.rotation = pair_f64(p)? }
+        else if code == 41i32 { t.x_scale = pair_f64(p)? }
+        else if code == 51i32 { t.oblique_angle = pair_f64(p)? }
+        else if code == 7i32 { t.style = pair_str(p)? }
+        else if code == 72i32 { t.h_align = pair_i16(p)? }
+        else if code == 73i32 { t.v_align = pair_i16(p)? }
+        else if code == 39i32 { t.thickness = pair_f64(p)? }
+        else if code == 210i32 { t.normal.x = pair_f64(p)? }
+        else if code == 220i32 { t.normal.y = pair_f64(p)? }
+        else if code == 230i32 { t.normal.z = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+    Entity { common: move common, specific: .Text(move t) }
+}
+
+priv fn parse_mtext(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let m: MTextEntity = MTextEntity.new(Point3.origin(), 1.0, "")
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { m.location.x = pair_f64(p)? }
+        else if code == 20i32 { m.location.y = pair_f64(p)? }
+        else if code == 30i32 { m.location.z = pair_f64(p)? }
+        else if code == 40i32 { m.height = pair_f64(p)? }
+        else if code == 41i32 { m.rect_width = pair_f64(p)? }
+        else if code == 71i32 { m.attachment = pair_i16(p)? }
+        else if code == 72i32 { m.direction = pair_i16(p)? }
+        else if code == 3i32 { m.extended_text.push(pair_str(p)?) }
+        else if code == 1i32 { m.text = pair_str(p)? }
+        else if code == 7i32 { m.style = pair_str(p)? }
+        else if code == 50i32 { m.rotation = pair_f64(p)? }
+        else if code == 11i32 { m.x_axis.x = pair_f64(p)? }
+        else if code == 21i32 { m.x_axis.y = pair_f64(p)? }
+        else if code == 31i32 { m.x_axis.z = pair_f64(p)? }
+        else if code == 210i32 { m.normal.x = pair_f64(p)? }
+        else if code == 220i32 { m.normal.y = pair_f64(p)? }
+        else if code == 230i32 { m.normal.z = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+    Entity { common: move common, specific: .MText(move m) }
+}
+
+priv fn parse_insert(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let ins: InsertEntity = InsertEntity.new("", Point3.origin())
+    let has_attribs: bool = false
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 2i32 { ins.name = pair_str(p)? }
+        else if code == 10i32 { ins.location.x = pair_f64(p)? }
+        else if code == 20i32 { ins.location.y = pair_f64(p)? }
+        else if code == 30i32 { ins.location.z = pair_f64(p)? }
+        else if code == 41i32 { ins.x_scale = pair_f64(p)? }
+        else if code == 42i32 { ins.y_scale = pair_f64(p)? }
+        else if code == 43i32 { ins.z_scale = pair_f64(p)? }
+        else if code == 50i32 { ins.rotation = pair_f64(p)? }
+        else if code == 70i32 { ins.column_count = pair_i16(p)? }
+        else if code == 71i32 { ins.row_count = pair_i16(p)? }
+        else if code == 44i32 { ins.column_spacing = pair_f64(p)? }
+        else if code == 45i32 { ins.row_spacing = pair_f64(p)? }
+        else if code == 66i32 { has_attribs = pair_i16(p)? != 0i16 }
+        else if code == 210i32 { ins.extrusion.x = pair_f64(p)? }
+        else if code == 220i32 { ins.extrusion.y = pair_f64(p)? }
+        else if code == 230i32 { ins.extrusion.z = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+    if has_attribs {
+        while true {
+            let .Some(p0) = s.next()? else { break }
+            if p0.code != 0i32 {
+                s.rewind()
+                break
+            }
+            if pair_eq(p0, "ATTRIB")? {
+                skip_non_zero_pairs(mut s)?
+            } else if pair_eq(p0, "SEQEND")? {
+                skip_non_zero_pairs(mut s)?
+                break
+            } else {
+                s.rewind()
+                break
+            }
+        }
+    }
+    Entity { common: move common, specific: .Insert(move ins) }
+}
+
+priv fn parse_ellipse(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let el: EllipseEntity = EllipseEntity.new(Point3.origin(), Vec3.x_axis(), 1.0)
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { el.center.x = pair_f64(p)? }
+        else if code == 20i32 { el.center.y = pair_f64(p)? }
+        else if code == 30i32 { el.center.z = pair_f64(p)? }
+        else if code == 11i32 { el.major_axis.x = pair_f64(p)? }
+        else if code == 21i32 { el.major_axis.y = pair_f64(p)? }
+        else if code == 31i32 { el.major_axis.z = pair_f64(p)? }
+        else if code == 210i32 { el.normal.x = pair_f64(p)? }
+        else if code == 220i32 { el.normal.y = pair_f64(p)? }
+        else if code == 230i32 { el.normal.z = pair_f64(p)? }
+        else if code == 40i32 { el.minor_axis_ratio = pair_f64(p)? }
+        else if code == 41i32 { el.start_param = pair_f64(p)? }
+        else if code == 42i32 { el.end_param = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+    Entity { common: move common, specific: .Ellipse(move el) }
+}
+
+priv fn parse_spline(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let sp: SplineEntity = SplineEntity.new(1i32)
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 210i32 { sp.normal.x = pair_f64(p)? }
+        else if code == 220i32 { sp.normal.y = pair_f64(p)? }
+        else if code == 230i32 { sp.normal.z = pair_f64(p)? }
+        else if code == 70i32 { sp.flags = pair_i16(p)?.to_i32() }
+        else if code == 71i32 { sp.degree = pair_i16(p)?.to_i32() }
+        else if code == 72i32 {
+            let kn: i16 = pair_i16(p)?
+            if kn > 0i16 && sp.knots.is_empty() {
+                sp.knots = Vec.with_capacity<f64>(std.num.min(kn.to_u64(), MAX_VERTS_PREALLOC))
+            }
+        } else if code == 73i32 {
+            let cn: i16 = pair_i16(p)?
+            if cn > 0i16 && sp.control_points.is_empty() {
+                sp.control_points = Vec.with_capacity<Point3>(std.num.min(cn.to_u64(), MAX_VERTS_PREALLOC))
+            }
+        } else if code == 74i32 {
+            let fn_c: i16 = pair_i16(p)?
+            if fn_c > 0i16 && sp.fit_points.is_empty() {
+                sp.fit_points = Vec.with_capacity<Point3>(std.num.min(fn_c.to_u64(), MAX_VERTS_PREALLOC))
+            }
+        } else if code == 42i32 { sp.knot_tolerance = pair_f64(p)? }
+        else if code == 43i32 { sp.control_tolerance = pair_f64(p)? }
+        else if code == 44i32 { sp.fit_tolerance = pair_f64(p)? }
+        else if code == 12i32 { sp.start_tangent.x = pair_f64(p)? }
+        else if code == 22i32 { sp.start_tangent.y = pair_f64(p)? }
+        else if code == 32i32 { sp.start_tangent.z = pair_f64(p)? }
+        else if code == 13i32 { sp.end_tangent.x = pair_f64(p)? }
+        else if code == 23i32 { sp.end_tangent.y = pair_f64(p)? }
+        else if code == 33i32 { sp.end_tangent.z = pair_f64(p)? }
+        else if code == 40i32 { sp.knots.push(pair_f64(p)?) }
+        else if code == 41i32 { sp.weights.push(pair_f64(p)?) }
+        else if code == 10i32 {
+            sp.control_points.push(Point3.new(pair_f64(p)?, 0.0, 0.0))
+        } else if code == 20i32 {
+            let clen: u64 = sp.control_points.len()
+            if clen > 0u64 {
+                let pt: Point3 = sp.control_points[clen - 1u64]
+                pt.y = pair_f64(p)?
+                sp.control_points[clen - 1u64] = pt
+            }
+        } else if code == 30i32 {
+            let clen: u64 = sp.control_points.len()
+            if clen > 0u64 {
+                let pt: Point3 = sp.control_points[clen - 1u64]
+                pt.z = pair_f64(p)?
+                sp.control_points[clen - 1u64] = pt
+            }
+        } else if code == 11i32 {
+            sp.fit_points.push(Point3.new(pair_f64(p)?, 0.0, 0.0))
+        } else if code == 21i32 {
+            let flen: u64 = sp.fit_points.len()
+            if flen > 0u64 {
+                let pt: Point3 = sp.fit_points[flen - 1u64]
+                pt.y = pair_f64(p)?
+                sp.fit_points[flen - 1u64] = pt
+            }
+        } else if code == 31i32 {
+            let flen: u64 = sp.fit_points.len()
+            if flen > 0u64 {
+                let pt: Point3 = sp.fit_points[flen - 1u64]
+                pt.z = pair_f64(p)?
+                sp.fit_points[flen - 1u64] = pt
+            }
+        } else {
+            apply_common_pair(mut common, p)?
+        }
+    }
+    Entity { common: move common, specific: .Spline(move sp) }
+}
+
+priv fn parse_ray(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let r: RayEntity = RayEntity.new(Point3.origin(), Vec3.x_axis())
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { r.start.x = pair_f64(p)? }
+        else if code == 20i32 { r.start.y = pair_f64(p)? }
+        else if code == 30i32 { r.start.z = pair_f64(p)? }
+        else if code == 11i32 { r.direction.x = pair_f64(p)? }
+        else if code == 21i32 { r.direction.y = pair_f64(p)? }
+        else if code == 31i32 { r.direction.z = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+    Entity { common: move common, specific: .Ray(r) }
+}
+
+priv fn parse_xline(mut s: PairStream) -> Entity fails { DxfError } {
+    let common: EntityCommon = EntityCommon.default()
+    let x: XLineEntity = XLineEntity.new(Point3.origin(), Vec3.x_axis())
+    while true {
+        let .Some(p) = s.next()? else { break }
+        if p.code == 0i32 { s.rewind(); break }
+        let code: i32 = p.code
+        if code == 10i32 { x.point.x = pair_f64(p)? }
+        else if code == 20i32 { x.point.y = pair_f64(p)? }
+        else if code == 30i32 { x.point.z = pair_f64(p)? }
+        else if code == 11i32 { x.direction.x = pair_f64(p)? }
+        else if code == 21i32 { x.direction.y = pair_f64(p)? }
+        else if code == 31i32 { x.direction.z = pair_f64(p)? }
+        else { apply_common_pair(mut common, p)? }
+    }
+    Entity { common: move common, specific: .XLine(x) }
+}
+
+priv fn parse_one_entity(mut s: PairStream, tag: EntityKindTag) -> Option<Entity> fails { DxfError } {
+    match tag {
+        .Line => .Some(parse_line(mut s)?),
+        .Point => .Some(parse_point(mut s)?),
+        .Circle => .Some(parse_circle(mut s)?),
+        .Arc => .Some(parse_arc(mut s)?),
+        .LwPolyline => .Some(parse_lwpolyline(mut s)?),
+        .Polyline => .Some(parse_polyline(mut s)?),
+        .Face3D => .Some(parse_face3d(mut s)?),
+        .Solid => .Some(parse_solid(mut s)?),
+        .Text => .Some(parse_text(mut s)?),
+        .MText => .Some(parse_mtext(mut s)?),
+        .Insert => .Some(parse_insert(mut s)?),
+        .Ellipse => .Some(parse_ellipse(mut s)?),
+        .Spline => .Some(parse_spline(mut s)?),
+        .Ray => .Some(parse_ray(mut s)?),
+        .XLine => .Some(parse_xline(mut s)?),
+        .Unknown => {
+            skip_non_zero_pairs(mut s)?
+            .None
+        },
+    }
+}
+
+priv fn parse_entities_section(mut s: PairStream, mut out: Vec<Entity>) fails { DxfError } {
+    while true {
+        let .Some(p0) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+        }
+        if p0.code != 0i32 {
+            fail DxfError.at(p0.line, p0.offset, .UnexpectedCodePair { code: p0.code })
+        }
+        let raw: [u8] = pair_bytes(p0)?
+        if std.bytes.eq(raw, "ENDSEC") {
+            s.rewind()
+            return
+        }
+        let tag: EntityKindTag = classify_entity_name(raw)
+        let opt: Option<Entity> = parse_one_entity(mut s, tag)?
+        if opt is .Some(ent) {
+            out.push(move ent)
+        }
+    }
+}
+
+priv fn parse_blocks_section(mut s: PairStream, mut out: Vec<Block>) fails { DxfError } {
+    while true {
+        let .Some(p0) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+        }
+        if p0.code == 0i32 && pair_eq(p0, "ENDSEC")? {
+            s.rewind()
+            return
+        }
+        if p0.code != 0i32 || !pair_eq(p0, "BLOCK")? {
+            fail DxfError.at(p0.line, p0.offset, .UnexpectedCodePair { code: p0.code })
+        }
+        let blk: Block = Block.new("")
+        while true {
+            let .Some(p) = s.next()? else {
+                fail DxfError.at(s.line(), s.pos(), .ExpectedEndBlk)
+            }
+            if p.code == 0i32 { s.rewind(); break }
+            let code: i32 = p.code
+            if code == 2i32 { blk.name = pair_str(p)? }
+            else if code == 8i32 { blk.layer = pair_str(p)? }
+            else if code == 5i32 { blk.handle = pair_str(p)? }
+            else if code == 70i32 { blk.flags = pair_i16(p)?.to_i32() }
+            else if code == 10i32 { blk.base_point.x = pair_f64(p)? }
+            else if code == 20i32 { blk.base_point.y = pair_f64(p)? }
+            else if code == 30i32 { blk.base_point.z = pair_f64(p)? }
+            else if code == 4i32 { blk.description = pair_str(p)? }
+        }
+        while true {
+            let .Some(ep) = s.next()? else {
+                fail DxfError.at(s.line(), s.pos(), .ExpectedEndBlk)
+            }
+            if ep.code != 0i32 {
+                fail DxfError.at(ep.line, ep.offset, .UnexpectedCodePair { code: ep.code })
+            }
+            let eraw: [u8] = pair_bytes(ep)?
+            if std.bytes.eq(eraw, "ENDBLK") {
+                skip_non_zero_pairs(mut s)?
+                break
+            }
+            if std.bytes.eq(eraw, "ENDSEC") || std.bytes.eq(eraw, "EOF") {
+                s.rewind()
+                break
+            }
+            let tag: EntityKindTag = classify_entity_name(eraw)
+            let opt: Option<Entity> = parse_one_entity(mut s, tag)?
+            if opt is .Some(ent) {
+                blk.entities.push(move ent)
+            }
+        }
+        out.push(move blk)
+    }
+}
+
+priv fn parse_dxf_stream(mut s: PairStream, input_len: u64) -> Drawing fails { DxfError } {
+    if input_len == 0u64 {
+        fail DxfError.at(1u64, 0u64, .UnexpectedEof)
+    }
+    let est_entities: u64 = std.num.clamp(input_len / 140u64, 16u64, MAX_ENTITY_PREALLOC)
+    let drawing: Drawing = Drawing {
+        header: HeaderVars.default(),
+        layers: Vec.with_capacity<Layer>(16u64),
+        line_types: Vec.new<LineType>(),
+        styles: Vec.new<TextStyle>(),
+        views: Vec.new<ViewEntry>(),
+        blocks: Vec.new<Block>(),
+        entities: Vec.with_capacity<Entity>(est_entities),
+    }
+
+    let saw_any: bool = false
+    while true {
+        let .Some(p0) = s.next()? else {
+            if !saw_any {
+                fail DxfError.at(1u64, 0u64, .UnexpectedEof)
+            }
+            break
+        }
+        if p0.code != 0i32 {
+            fail DxfError.at(p0.line, p0.offset, .ExpectedSection)
+        }
+        let raw0: [u8] = pair_bytes(p0)?
+        if std.bytes.eq(raw0, "EOF") {
+            saw_any = true
+            break
+        }
+        if !std.bytes.eq(raw0, "SECTION") {
+            fail DxfError.at(p0.line, p0.offset, .ExpectedSection)
+        }
+        saw_any = true
+
+        let .Some(p2) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedSectionName)
+        }
+        if p2.code != 2i32 {
+            fail DxfError.at(p2.line, p2.offset, .ExpectedSectionName)
+        }
+        let sec: [u8] = pair_bytes(p2)?
+        if std.bytes.eq(sec, "HEADER") {
+            parse_header_section(mut s, mut drawing.header)?
+        } else if std.bytes.eq(sec, "TABLES") {
+            parse_tables_section(mut s, mut drawing)?
+        } else if std.bytes.eq(sec, "BLOCKS") {
+            parse_blocks_section(mut s, mut drawing.blocks)?
+        } else if std.bytes.eq(sec, "ENTITIES") {
+            parse_entities_section(mut s, mut drawing.entities)?
+        } else {
+            swallow_section(mut s)?
+        }
+
+        let .Some(end_sec) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+        }
+        if end_sec.code != 0i32 || !pair_eq(end_sec, "ENDSEC")? {
+            fail DxfError.at(end_sec.line, end_sec.offset, .ExpectedEndSec)
+        }
+    }
+
+    drawing
+}
+
+/// Parse an AutoCAD DXF drawing (auto-detecting ASCII vs Binary DXF).
+pub fn parse_dxf(data: [u8]) -> Drawing fails { DxfError } {
+    let s: PairStream = PairStream.auto(data)?
+    parse_dxf_stream(mut s, data.len())?
+}
+
+/// Parse an ASCII AutoCAD DXF drawing directly.
+pub fn parse_dxf_ascii(data: [u8]) -> Drawing fails { DxfError } {
+    let s: PairStream = PairStream.from_ascii(data)
+    parse_dxf_stream(mut s, data.len())?
+}
+
+/// Parse a Binary AutoCAD DXF drawing directly (requires the 22-byte sentinel).
+pub fn parse_dxf_binary(data: [u8]) -> Drawing fails { DxfError } {
+    let s: PairStream = PairStream.from_binary(data)?
+    parse_dxf_stream(mut s, data.len())?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Streaming Entity Cursor & Summary Scanner
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation summary header of a single entity observed during streaming.
+@derive(Copy)
+pub struct EntityHeaderView {
+    pub kind: EntityKindTag
+    pub layer_raw: [u8]
+    pub offset: u64
+    pub pair_count: u64
+}
+
+/// Zero-allocation streaming cursor over the `ENTITIES` section of an ASCII or Binary DXF.
+pub struct EntityStreamCursor {
+    priv data: [u8]
+    priv stream: PairStream
+    priv finished: bool
+}
+
+/// Locate the `ENTITIES` section in `data` (ASCII or Binary) and return a zero-alloc
+/// streaming cursor over its entities.
+pub fn EntityStreamCursor.new(data: [u8]) -> EntityStreamCursor fails { DxfError } {
+    let s: PairStream = PairStream.auto(data)?
+    let found: bool = false
+    while true {
+        let .Some(p0) = s.next()? else { break }
+        if p0.code == 0i32 {
+            let r0: [u8] = pair_bytes(p0)?
+            if std.bytes.eq(r0, "EOF") {
+                break
+            }
+            if std.bytes.eq(r0, "SECTION") {
+                let .Some(p2) = s.next()? else {
+                    fail DxfError.at(s.line(), s.pos(), .ExpectedSectionName)
+                }
+                if p2.code != 2i32 {
+                    fail DxfError.at(p2.line, p2.offset, .ExpectedSectionName)
+                }
+                if std.bytes.eq(pair_bytes(p2)?, "ENTITIES") {
+                    found = true
+                    break
+                }
+                swallow_section(mut s)?
+                let .Some(es) = s.next()? else {
+                    fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+                }
+                if es.code != 0i32 || !pair_eq(es, "ENDSEC")? {
+                    fail DxfError.at(es.line, es.offset, .ExpectedEndSec)
+                }
+            }
+        }
+    }
+    EntityStreamCursor { data, stream: move s, finished: !found }
+}
+
+/// Advance to the next entity inside `ENTITIES` with 0 heap allocations.
+pub fn EntityStreamCursor.next(mut c: EntityStreamCursor) -> Option<EntityHeaderView> fails { DxfError } {
+    if c.finished {
+        return .None
+    }
+    let .Some(p0) = c.stream.next()? else {
+        c.finished = true
+        return .None
+    }
+    if p0.code != 0i32 {
+        fail DxfError.at(p0.line, p0.offset, .UnexpectedCodePair { code: p0.code })
+    }
+    let raw: [u8] = pair_bytes(p0)?
+    if std.bytes.eq(raw, "ENDSEC") || std.bytes.eq(raw, "EOF") {
+        c.finished = true
+        return .None
+    }
+    let kind: EntityKindTag = classify_entity_name(raw)
+    let ent_offset: u64 = p0.offset
+    let layer_off: u64 = 0u64
+    let layer_len: u64 = 0u64
+    let pair_count: u64 = 0u64
+    while true {
+        let .Some(p) = c.stream.next()? else {
+            c.finished = true
+            break
+        }
+        if p.code == 0i32 {
+            c.stream.rewind()
+            break
+        }
+        if p.code == 8i32 {
+            layer_off = p.val_offset
+            layer_len = pair_bytes(p)?.len()
+        }
+        pair_count += 1u64
+    }
+    let layer_raw: [u8] = c.data[layer_off..layer_off + layer_len]
+    .Some(EntityHeaderView { kind, layer_raw, offset: ent_offset, pair_count })
+}
+
+/// Zero-allocation summary statistics produced by `scan_entities_summary`.
+@derive(Eq, Show)
+pub struct EntitySummary {
+    pub acad_version: AcadVersion
+    pub layers_count: u64
+    pub blocks_count: u64
+    pub total_entities: u64
+    pub lines: u64
+    pub points: u64
+    pub circles: u64
+    pub arcs: u64
+    pub lwpolylines: u64
+    pub polylines: u64
+    pub faces3d: u64
+    pub solids: u64
+    pub texts: u64
+    pub mtexts: u64
+    pub inserts: u64
+    pub ellipses: u64
+    pub splines: u64
+    pub rays: u64
+    pub xlines: u64
+    pub unknown_entities: u64
+    pub total_vertices: u64
+    pub has_bounds: bool
+    pub bounds: BoundingBox
+}
+
+/// Empty `EntitySummary` initialized to zeros.
+pub fn EntitySummary.empty() -> EntitySummary {
+    EntitySummary {
+        acad_version: .Ac1009,
+        layers_count: 0u64,
+        blocks_count: 0u64,
+        total_entities: 0u64,
+        lines: 0u64,
+        points: 0u64,
+        circles: 0u64,
+        arcs: 0u64,
+        lwpolylines: 0u64,
+        polylines: 0u64,
+        faces3d: 0u64,
+        solids: 0u64,
+        texts: 0u64,
+        mtexts: 0u64,
+        inserts: 0u64,
+        ellipses: 0u64,
+        splines: 0u64,
+        rays: 0u64,
+        xlines: 0u64,
+        unknown_entities: 0u64,
+        total_vertices: 0u64,
+        has_bounds: false,
+        bounds: BoundingBox.from_point(Point3.origin()),
+    }
+}
+
+@inline(always)
+priv fn summary_expand(mut sum: EntitySummary, p: Point3) {
+    if !sum.has_bounds {
+        sum.bounds = BoundingBox.from_point(p)
+        sum.has_bounds = true
+    } else {
+        sum.bounds.expand_point(p)
+    }
+}
+
+/// Scan an entire ASCII or Binary DXF drawing with **0 heap allocations** (suitable for
+/// `@budget(max_heap_allocs: 0)`), counting `$ACADVER`, layers, blocks, every entity type,
+/// polyline/spline vertices, and streaming 3D bounding-box extents.
+pub fn scan_entities_summary(data: [u8]) -> EntitySummary fails { DxfError } {
+    if data.len() == 0u64 {
+        fail DxfError.at(1u64, 0u64, .UnexpectedEof)
+    }
+    let s: PairStream = PairStream.auto(data)?
+    let sum: EntitySummary = EntitySummary.empty()
+
+    while true {
+        let .Some(p0) = s.next()? else { break }
+        if p0.code != 0i32 {
+            fail DxfError.at(p0.line, p0.offset, .ExpectedSection)
+        }
+        let r0: [u8] = pair_bytes(p0)?
+        if std.bytes.eq(r0, "EOF") {
+            break
+        }
+        if !std.bytes.eq(r0, "SECTION") {
+            fail DxfError.at(p0.line, p0.offset, .ExpectedSection)
+        }
+        let .Some(p2) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedSectionName)
+        }
+        if p2.code != 2i32 {
+            fail DxfError.at(p2.line, p2.offset, .ExpectedSectionName)
+        }
+        let sec: [u8] = pair_bytes(p2)?
+        if std.bytes.eq(sec, "HEADER") {
+            let in_ver: bool = false
+            while true {
+                let .Some(hp) = s.next()? else {
+                    fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+                }
+                if hp.code == 0i32 { s.rewind(); break }
+                if hp.code == 9i32 {
+                    in_ver = std.bytes.eq(pair_bytes(hp)?, r"$ACADVER")
+                } else if in_ver && hp.code == 1i32 {
+                    sum.acad_version = AcadVersion.from_bytes(pair_bytes(hp)?)
+                }
+            }
+        } else if std.bytes.eq(sec, "TABLES") {
+            let in_layer_table: bool = false
+            while true {
+                let .Some(tp) = s.next()? else {
+                    fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+                }
+                if tp.code == 0i32 {
+                    let tr: [u8] = pair_bytes(tp)?
+                    if std.bytes.eq(tr, "ENDSEC") {
+                        s.rewind()
+                        break
+                    } else if std.bytes.eq(tr, "TABLE") {
+                        let .Some(tn) = s.next()? else {
+                            fail DxfError.at(s.line(), s.pos(), .ExpectedTableName)
+                        }
+                        in_layer_table = tn.code == 2i32 && std.bytes.eq(pair_bytes(tn)?, "LAYER")
+                    } else if std.bytes.eq(tr, "ENDTAB") {
+                        in_layer_table = false
+                    } else if in_layer_table && std.bytes.eq(tr, "LAYER") {
+                        sum.layers_count += 1u64
+                    }
+                }
+            }
+        } else if std.bytes.eq(sec, "BLOCKS") {
+            while true {
+                let .Some(bp) = s.next()? else {
+                    fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+                }
+                if bp.code == 0i32 {
+                    let br: [u8] = pair_bytes(bp)?
+                    if std.bytes.eq(br, "ENDSEC") {
+                        s.rewind()
+                        break
+                    } else if std.bytes.eq(br, "BLOCK") {
+                        sum.blocks_count += 1u64
+                    }
+                }
+            }
+        } else if std.bytes.eq(sec, "ENTITIES") {
+            while true {
+                let .Some(ep) = s.next()? else {
+                    fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+                }
+                if ep.code != 0i32 {
+                    fail DxfError.at(ep.line, ep.offset, .UnexpectedCodePair { code: ep.code })
+                }
+                let er: [u8] = pair_bytes(ep)?
+                if std.bytes.eq(er, "ENDSEC") {
+                    s.rewind()
+                    break
+                }
+                if std.bytes.eq(er, "VERTEX") {
+                    let vx: f64 = 0.0
+                    let vy: f64 = 0.0
+                    let vz: f64 = 0.0
+                    while true {
+                        let .Some(vp) = s.next()? else { break }
+                        if vp.code == 0i32 { s.rewind(); break }
+                        if vp.code == 10i32 { vx = pair_f64(vp)? }
+                        else if vp.code == 20i32 { vy = pair_f64(vp)? }
+                        else if vp.code == 30i32 { vz = pair_f64(vp)? }
+                    }
+                    sum.total_vertices += 1u64
+                    summary_expand(mut sum, Point3.new(vx, vy, vz))
+                } else if std.bytes.eq(er, "SEQEND") || std.bytes.eq(er, "ATTRIB") {
+                    skip_non_zero_pairs(mut s)?
+                } else {
+                    let tag: EntityKindTag = classify_entity_name(er)
+                    sum.total_entities += 1u64
+                    match tag {
+                        .Line => sum.lines += 1u64,
+                        .Point => sum.points += 1u64,
+                        .Circle => sum.circles += 1u64,
+                        .Arc => sum.arcs += 1u64,
+                        .LwPolyline => sum.lwpolylines += 1u64,
+                        .Polyline => sum.polylines += 1u64,
+                        .Face3D => sum.faces3d += 1u64,
+                        .Solid => sum.solids += 1u64,
+                        .Text => sum.texts += 1u64,
+                        .MText => sum.mtexts += 1u64,
+                        .Insert => sum.inserts += 1u64,
+                        .Ellipse => sum.ellipses += 1u64,
+                        .Spline => sum.splines += 1u64,
+                        .Ray => sum.rays += 1u64,
+                        .XLine => sum.xlines += 1u64,
+                        .Unknown => sum.unknown_entities += 1u64,
+                    }
+                    // Stream coordinates directly into bounds without allocating
+                    let p10: Point3 = Point3.origin()
+                    let has10: bool = false
+                    let p11: Point3 = Point3.origin()
+                    let has11: bool = false
+                    let p12: Point3 = Point3.origin()
+                    let has12: bool = false
+                    let p13: Point3 = Point3.origin()
+                    let has13: bool = false
+                    let rad: f64 = 0.0
+                    let elev: f64 = 0.0
+                    while true {
+                        let .Some(fp) = s.next()? else { break }
+                        if fp.code == 0i32 { s.rewind(); break }
+                        let fc: i32 = fp.code
+                        if fc == 10i32 {
+                            if (tag is .LwPolyline || tag is .Spline) && has10 {
+                                summary_expand(mut sum, Point3.new(p10.x, p10.y, if tag is .LwPolyline { elev } else { p10.z }))
+                                sum.total_vertices += 1u64
+                                p10 = Point3.origin()
+                            }
+                            p10.x = pair_f64(fp)?
+                            has10 = true
+                        } else if fc == 20i32 {
+                            p10.y = pair_f64(fp)?
+                        } else if fc == 30i32 {
+                            p10.z = pair_f64(fp)?
+                        } else if fc == 11i32 {
+                            p11.x = pair_f64(fp)?
+                            has11 = true
+                        } else if fc == 21i32 {
+                            p11.y = pair_f64(fp)?
+                        } else if fc == 31i32 {
+                            p11.z = pair_f64(fp)?
+                        } else if fc == 12i32 {
+                            p12.x = pair_f64(fp)?
+                            has12 = true
+                        } else if fc == 22i32 {
+                            p12.y = pair_f64(fp)?
+                        } else if fc == 32i32 {
+                            p12.z = pair_f64(fp)?
+                        } else if fc == 13i32 {
+                            p13.x = pair_f64(fp)?
+                            has13 = true
+                        } else if fc == 23i32 {
+                            p13.y = pair_f64(fp)?
+                        } else if fc == 33i32 {
+                            p13.z = pair_f64(fp)?
+                        } else if fc == 40i32 {
+                            rad = pair_f64(fp)?
+                        } else if fc == 38i32 {
+                            elev = pair_f64(fp)?
+                        }
+                    }
+                    if tag is .Circle || tag is .Arc {
+                        let r: f64 = if rad < 0.0 { -rad } else { rad }
+                        summary_expand(mut sum, Point3.new(p10.x - r, p10.y - r, p10.z))
+                        summary_expand(mut sum, Point3.new(p10.x + r, p10.y + r, p10.z))
+                    } else if tag is .LwPolyline || tag is .Spline {
+                        if has10 {
+                            summary_expand(mut sum, Point3.new(p10.x, p10.y, if tag is .LwPolyline { elev } else { p10.z }))
+                            sum.total_vertices += 1u64
+                        }
+                    } else if tag is .Face3D || tag is .Solid {
+                        if has10 { summary_expand(mut sum, p10) }
+                        if has11 { summary_expand(mut sum, p11) }
+                        if has12 { summary_expand(mut sum, p12) }
+                        if has13 { summary_expand(mut sum, p13) }
+                    } else if tag is .Line {
+                        if has10 { summary_expand(mut sum, p10) }
+                        if has11 { summary_expand(mut sum, p11) }
+                    } else if has10 && !(tag is .Polyline) && !(tag is .Unknown) {
+                        summary_expand(mut sum, p10)
+                    }
+                }
+            }
+        } else {
+            swallow_section(mut s)?
+        }
+
+        let .Some(es) = s.next()? else {
+            fail DxfError.at(s.line(), s.pos(), .ExpectedEndSec)
+        }
+        if es.code != 0i32 || !pair_eq(es, "ENDSEC")? {
+            fail DxfError.at(es.line, es.offset, .ExpectedEndSec)
+        }
+    }
+
+    sum
+}

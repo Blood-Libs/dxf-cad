@@ -1,0 +1,404 @@
+/// Core AutoCAD DXF data model: version codes (`AC1009`..`AC1032`), 3D geometry primitives
+/// (`Point3`, `Vec3`, `LwVertex`, `BoundingBox`), ACI color indices (`ColorIndex`), header
+/// variables (`HeaderVars`), and `TABLES` entries (`Layer`, `LineType`, `TextStyle`, `ViewEntry`).
+namespace dxf_cad
+
+/// AutoCAD drawing database version (`$ACADVER`).
+@derive(Copy, Eq, Show)
+pub enum AcadVersion {
+    /// AutoCAD R12 (`AC1009`).
+    Ac1009
+    /// AutoCAD R13 (`AC1012`).
+    Ac1012
+    /// AutoCAD R14 (`AC1014`).
+    Ac1014
+    /// AutoCAD 2000 / 2000i / 2002 (`AC1015`).
+    Ac1015
+    /// AutoCAD 2004 / 2005 / 2006 (`AC1018`).
+    Ac1018
+    /// AutoCAD 2007 / 2008 / 2009 (`AC1021`).
+    Ac1021
+    /// AutoCAD 2010 / 2011 / 2012 (`AC1024`).
+    Ac1024
+    /// AutoCAD 2013 / 2014 / 2015 / 2016 / 2017 (`AC1027`).
+    Ac1027
+    /// AutoCAD 2018+ (`AC1032`).
+    Ac1032
+}
+
+/// Canonical `$ACADVER` string token (e.g. `"AC1015"` for R2000).
+@inline(always)
+pub fn AcadVersion.as_str(v: AcadVersion) -> str {
+    match v {
+        .Ac1009 => "AC1009",
+        .Ac1012 => "AC1012",
+        .Ac1014 => "AC1014",
+        .Ac1015 => "AC1015",
+        .Ac1018 => "AC1018",
+        .Ac1021 => "AC1021",
+        .Ac1024 => "AC1024",
+        .Ac1027 => "AC1027",
+        .Ac1032 => "AC1032",
+    }
+}
+
+/// Compact numeric version rank (`1 = AC1009` .. `9 = AC1032`).
+@inline(always)
+pub fn AcadVersion.rank(v: AcadVersion) -> u8 {
+    match v {
+        .Ac1009 => 1u8,
+        .Ac1012 => 2u8,
+        .Ac1014 => 3u8,
+        .Ac1015 => 4u8,
+        .Ac1018 => 5u8,
+        .Ac1021 => 6u8,
+        .Ac1024 => 7u8,
+        .Ac1027 => 8u8,
+        .Ac1032 => 9u8,
+    }
+}
+
+/// True for AutoCAD R13 (`AC1012`) and later, where Binary DXF uses 2-byte LE group codes
+/// and 1-byte boolean payloads.
+@inline(always)
+pub fn AcadVersion.uses_two_byte_binary_codes(v: AcadVersion) -> bool {
+    !(v is .Ac1009)
+}
+
+/// Parse an AutoCAD `$ACADVER` string from raw bytes (defaults to `Ac1009` for unknown/legacy codes,
+/// matching `dxf-rs`'s `AcadVersion::from_safe`).
+pub fn AcadVersion.from_bytes(raw: [u8]) -> AcadVersion {
+    let s: [u8] = trim_ascii_ws(raw)
+    if std.bytes.eq(s, "AC1015") || std.bytes.eq(s, "15.0") || std.bytes.eq(s, "15.05") || std.bytes.eq(s, "15.06") {
+        return .Ac1015
+    }
+    if std.bytes.eq(s, "AC1018") || std.bytes.eq(s, "16.0") || std.bytes.eq(s, "16.1") || std.bytes.eq(s, "16.2") {
+        return .Ac1018
+    }
+    if std.bytes.eq(s, "AC1021") || std.bytes.eq(s, "17.0") || std.bytes.eq(s, "17.1") || std.bytes.eq(s, "17.2") {
+        return .Ac1021
+    }
+    if std.bytes.eq(s, "AC1024") || std.bytes.eq(s, "18.0") || std.bytes.eq(s, "18.1") || std.bytes.eq(s, "18.2") {
+        return .Ac1024
+    }
+    if std.bytes.eq(s, "AC1027") || std.bytes.eq(s, "19.0") || std.bytes.eq(s, "19.1") || std.bytes.eq(s, "19.2") || std.bytes.eq(s, "19.3") {
+        return .Ac1027
+    }
+    if std.bytes.eq(s, "AC1032") {
+        return .Ac1032
+    }
+    if std.bytes.eq(s, "AC1014") || std.bytes.eq(s, "14") || std.bytes.eq(s, "14.01") {
+        return .Ac1014
+    }
+    if std.bytes.eq(s, "AC1012") || std.bytes.eq(s, "AC1011") {
+        return .Ac1012
+    }
+    .Ac1009
+}
+
+/// 3D Cartesian coordinate in World/Object Coordinate System (`f64`).
+@derive(Copy, Eq, Show)
+pub struct Point3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// Construct a `Point3(x, y, z)`.
+@inline(always)
+pub fn Point3.new(x: f64, y: f64, z: f64) -> Point3 {
+    Point3 { x, y, z }
+}
+
+/// Origin point `(0.0, 0.0, 0.0)`.
+@inline(always)
+pub fn Point3.origin() -> Point3 {
+    Point3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// 3D direction / extrusion vector (`f64`).
+@derive(Copy, Eq, Show)
+pub struct Vec3 {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+/// Construct a `Vec3(x, y, z)`.
+@inline(always)
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+/// Unit +Z axis `(0.0, 0.0, 1.0)` — the default AutoCAD extrusion direction.
+@inline(always)
+pub fn Vec3.z_axis() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+}
+
+/// Unit +X axis `(1.0, 0.0, 0.0)`.
+@inline(always)
+pub fn Vec3.x_axis() -> Vec3 {
+    Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+}
+
+/// Single vertex of a lightweight 2D polyline (`LWPOLYLINE`).
+@derive(Copy, Eq, Show)
+pub struct LwVertex {
+    pub x: f64
+    pub y: f64
+    pub start_width: f64
+    pub end_width: f64
+    pub bulge: f64
+}
+
+/// Construct a simple 2D `LwVertex` at `(x, y)` with zero width and zero bulge.
+@inline(always)
+pub fn LwVertex.new(x: f64, y: f64) -> LwVertex {
+    LwVertex { x, y, start_width: 0.0, end_width: 0.0, bulge: 0.0 }
+}
+
+/// Construct an `LwVertex` at `(x, y)` with a specified arc `bulge` (`tan(theta / 4)`).
+@inline(always)
+pub fn LwVertex.with_bulge(x: f64, y: f64, bulge: f64) -> LwVertex {
+    LwVertex { x, y, start_width: 0.0, end_width: 0.0, bulge }
+}
+
+/// AutoCAD Color Index (ACI, group code `62`).
+///
+/// Special values: `0` = BYBLOCK, `1..=255` = ACI palette index, `256` = BYLAYER,
+/// `257` = BYENTITY, negative = turned-off layer color on raw DXF streams.
+@derive(Copy, Eq, Show)
+pub struct ColorIndex {
+    pub raw: i16
+}
+
+/// Construct a `ColorIndex` from its raw DXF group-code `62` integer.
+@inline(always)
+pub fn ColorIndex.from_raw(raw: i16) -> ColorIndex {
+    ColorIndex { raw }
+}
+
+/// Construct a `ColorIndex` from an ACI palette index (`1..=255`).
+@inline(always)
+pub fn ColorIndex.from_index(idx: u8) -> ColorIndex {
+    ColorIndex { raw: idx.to_i16() }
+}
+
+/// Default BYLAYER color (`256`).
+@inline(always)
+pub fn ColorIndex.by_layer() -> ColorIndex {
+    ColorIndex { raw: 256i16 }
+}
+
+/// Default BYBLOCK color (`0`).
+@inline(always)
+pub fn ColorIndex.by_block() -> ColorIndex {
+    ColorIndex { raw: 0i16 }
+}
+
+/// True if this color inherits from its layer (`256`).
+@inline(always)
+pub fn ColorIndex.is_by_layer(c: ColorIndex) -> bool {
+    c.raw == 256i16
+}
+
+/// True if this color inherits from its enclosing block (`0`).
+@inline(always)
+pub fn ColorIndex.is_by_block(c: ColorIndex) -> bool {
+    c.raw == 0i16
+}
+
+/// True if this color is a concrete ACI index in `1..=255`.
+@inline(always)
+pub fn ColorIndex.is_index(c: ColorIndex) -> bool {
+    c.raw >= 1i16 && c.raw <= 255i16
+}
+
+/// Return `Some(u8)` when `c` is a concrete ACI index (`1..=255`), or `None` otherwise.
+@inline(always)
+pub fn ColorIndex.index(c: ColorIndex) -> Option<u8> {
+    if c.raw >= 1i16 && c.raw <= 255i16 {
+        .Some(c.raw.to_u8())
+    } else {
+        .None
+    }
+}
+
+/// Axis-aligned 3D bounding box.
+@derive(Copy, Eq, Show)
+pub struct BoundingBox {
+    pub min: Point3
+    pub max: Point3
+}
+
+/// Create a degenerate bounding box containing a single point `p`.
+@inline(always)
+pub fn BoundingBox.from_point(p: Point3) -> BoundingBox {
+    BoundingBox { min: p, max: p }
+}
+
+/// Expand `bb` in place to enclose point `p`.
+@inline(always)
+pub fn BoundingBox.expand_point(mut bb: BoundingBox, p: Point3) {
+    if p.x < bb.min.x { bb.min.x = p.x }
+    if p.y < bb.min.y { bb.min.y = p.y }
+    if p.z < bb.min.z { bb.min.z = p.z }
+    if p.x > bb.max.x { bb.max.x = p.x }
+    if p.y > bb.max.y { bb.max.y = p.y }
+    if p.z > bb.max.z { bb.max.z = p.z }
+}
+
+/// Expand `bb` in place to enclose `other`.
+@inline(always)
+pub fn BoundingBox.expand_box(mut bb: BoundingBox, other: BoundingBox) {
+    bb.expand_point(other.min)
+    bb.expand_point(other.max)
+}
+
+/// X extent (`max.x - min.x`).
+@inline(always)
+pub fn BoundingBox.width(bb: BoundingBox) -> f64 {
+    bb.max.x - bb.min.x
+}
+
+/// Y extent (`max.y - min.y`).
+@inline(always)
+pub fn BoundingBox.height(bb: BoundingBox) -> f64 {
+    bb.max.y - bb.min.y
+}
+
+/// Z extent (`max.z - min.z`).
+@inline(always)
+pub fn BoundingBox.depth(bb: BoundingBox) -> f64 {
+    bb.max.z - bb.min.z
+}
+
+/// Selected drawing-wide AutoCAD `HEADER` variables (`$ACADVER`, `$INSBASE`, `$EXTMIN`,
+/// `$EXTMAX`, `$LIMMIN`, `$LIMMAX`, `$MEASUREMENT`, `$INSUNITS`, `$CLAYER`).
+@derive(Eq, Show)
+pub struct HeaderVars {
+    pub acad_version: AcadVersion
+    pub insbase: Point3
+    pub extmin: Point3
+    pub extmax: Point3
+    pub limmin: Point3
+    pub limmax: Point3
+    pub measurement: i16
+    pub insunits: i16
+    pub clayer: str
+}
+
+/// Construct `HeaderVars` initialized to canonical AutoCAD defaults (`AC1009`, origin extents,
+/// limits `(0,0)-(12,9)`, `clayer = "0"`).
+pub fn HeaderVars.default() -> HeaderVars {
+    HeaderVars {
+        acad_version: .Ac1009,
+        insbase: Point3.origin(),
+        extmin: Point3.origin(),
+        extmax: Point3.origin(),
+        limmin: Point3.origin(),
+        limmax: Point3.new(12.0, 9.0, 0.0),
+        measurement: 0i16,
+        insunits: 0i16,
+        clayer: "0",
+    }
+}
+
+/// `TABLES` -> `LAYER` symbol table record.
+@derive(Eq, Show)
+pub struct Layer {
+    pub name: str
+    pub color: ColorIndex
+    pub line_type: str
+    pub flags: i16
+    pub is_on: bool
+    pub line_weight: i16
+}
+
+/// Construct a `Layer` with canonical defaults (ACI color 7, `"CONTINUOUS"`, `is_on: true`).
+pub fn Layer.new(name: str) -> Layer {
+    Layer {
+        name: name.clone(),
+        color: ColorIndex.from_index(7u8),
+        line_type: "CONTINUOUS",
+        flags: 0i16,
+        is_on: true,
+        line_weight: 0i16,
+    }
+}
+
+/// `TABLES` -> `LTYPE` line-type symbol table record.
+@derive(Eq, Show)
+pub struct LineType {
+    pub name: str
+    pub description: str
+    pub flags: i16
+    pub pattern_length: f64
+    pub dashes: Vec<f64>
+}
+
+/// Construct an empty continuous `LineType`.
+pub fn LineType.new(name: str) -> LineType {
+    LineType {
+        name: name.clone(),
+        description: "",
+        flags: 0i16,
+        pattern_length: 0.0,
+        dashes: Vec.new<f64>(),
+    }
+}
+
+/// `TABLES` -> `STYLE` text style symbol table record.
+@derive(Eq, Show)
+pub struct TextStyle {
+    pub name: str
+    pub flags: i16
+    pub text_height: f64
+    pub width_factor: f64
+    pub oblique_angle: f64
+    pub primary_font: str
+    pub big_font: str
+}
+
+/// Construct a `TextStyle` with canonical AutoCAD defaults.
+pub fn TextStyle.new(name: str) -> TextStyle {
+    TextStyle {
+        name: name.clone(),
+        flags: 0i16,
+        text_height: 0.0,
+        width_factor: 1.0,
+        oblique_angle: 0.0,
+        primary_font: "txt",
+        big_font: "",
+    }
+}
+
+/// `TABLES` -> `VIEW` named view symbol table record.
+@derive(Eq, Show)
+pub struct ViewEntry {
+    pub name: str
+    pub flags: i16
+    pub height: f64
+    pub width: f64
+    pub center: Point3
+    pub direction: Vec3
+    pub target: Point3
+    pub lens_length: f64
+    pub twist_angle: f64
+}
+
+/// Construct a `ViewEntry` with canonical defaults.
+pub fn ViewEntry.new(name: str) -> ViewEntry {
+    ViewEntry {
+        name: name.clone(),
+        flags: 0i16,
+        height: 1.0,
+        width: 1.0,
+        center: Point3.origin(),
+        direction: Vec3.z_axis(),
+        target: Point3.origin(),
+        lens_length: 1.0,
+        twist_angle: 0.0,
+    }
+}
