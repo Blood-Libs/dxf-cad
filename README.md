@@ -150,6 +150,27 @@ let binary_bytes: Vec<u8> = dxf_cad.write_dxf_binary(d)?
 - **DXB format:** Only ASCII DXF and Binary DXF are implemented (`AutoCAD DXB 1.0` is out of scope for v0.1.0).
 - **In-memory slice input:** Readers operate on `[u8]` for zero-I/O freestanding compatibility.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `dxf` 0.6.2 using identical fixtures, identical FNV-1a 64-bit output checksums (`12853138690263028401`), ABBA interleaving, and `5×` liveness gates. Full harness and all 159 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 158-dxf-cad Benchmark Workload (AutoCAD DXF R2000 Full CAD Drawing Parse)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.508 ms/call | 1.734 ms/call | **Blood 3.41× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2372 KiB | 5404 KiB | -56% |
+| **Native ELF binary** (stripped release) | 292.4 KiB | 1059.1 KiB | -72% |
+| **Release build time** (cold) | 2.6s | 16.7s | 6.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.764 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 177.7 KiB / **57.3 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 99.4 KiB / **42.0 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=36 executed=36 passed=36 failed=0 skipped=0 refused=0` (1.06s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 3.41× faster natively** (`0.508 ms` vs `1.734 ms`) and Blood runs **100% freestanding in WASM32** (`0.764 ms`, `42.0 KiB` `Oz` gz, `0` host imports), whereas `dxf` 0.6.2 fails freestanding `wasm32-unknown-unknown`, with `0 unsafe`, `caps: []`, -72% native ELF, and -56% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 Independent clean-room pure Blood implementation inspired by [`ixmilia/dxf-rs`](https://github.com/ixmilia/dxf-rs) (`dxf 0.6.2`, MIT). See [`NOTICE.md`](NOTICE.md) and [`LICENSE`](LICENSE) (MIT).
