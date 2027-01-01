@@ -1,0 +1,27 @@
+# dxf-cad (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) AutoCAD DXF ASCII & Binary (R12-R2018) 2D/3D CAD codec: zero-alloc pair/entity streaming, 15 entities, layers, bounding boxes & DxfWriter
+
+- Version: v0.1.0
+- Package name: dxf_cad
+- Install: `blood pkg add github:Blood-Libs/dxf-cad@v0.1.0 --name dxf_cad`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/dxf-cad
+- Docs: https://blood-libs.github.io/dxf-cad/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.508 ms vs Rust 1.734 ms (3.41x Rust/Blood)
+- WASM32: Blood 0.764 ms (Rust N/A freestanding)
+- Native ELF: Blood 292.4 KiB vs Rust 1059.1 KiB (-72%)
+- Peak RSS: Blood 2372 KiB vs Rust 5404 KiB (-56%)
+
+## Modules (6 source files, 5534 LOC, 17 pub fn)
+- `code_pair.blood` (911 LOC, 10 pub fn, 8 pub types)
+- `entities.blood` (642 LOC, 0 pub fn, 22 pub types)
+- `error.blood` (73 LOC, 0 pub fn, 2 pub types)
+- `parser.blood` (1585 LOC, 5 pub fn, 3 pub types)
+- `types.blood` (404 LOC, 0 pub fn, 11 pub types)
+- `writer.blood` (663 LOC, 2 pub fn, 1 pub types)
